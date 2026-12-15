@@ -5,7 +5,7 @@ metadata:
   labels:
     app: flink
 data:
-  flink-conf.yaml: |+
+  config.yaml: |+
     jobmanager.rpc.address: flink-jobmanager
     taskmanager.numberOfTaskSlots: 1
     blob.server.port: 6124
@@ -13,21 +13,62 @@ data:
     taskmanager.rpc.port: 6122
     queryable-state.proxy.ports: 6125
     jobmanager.memory.process.size: 4Gb
-    taskmanager.memory.process.size: 4Gb
+    # TaskManager memory budget. The pod requests/limits 4608Mi (see
+    # taskmanager-deployment.yaml), so the previous 2200m left ~2.4 GiB of the
+    # allocation unused. 4000m is ~87% of the cgroup limit — the usual
+    # Flink-on-K8s guidance — leaving ~600 MiB of slack for allocations Flink
+    # does not account for (RocksDB iterators / compaction buffers, native
+    # libs, the entrypoint shell).
+    #
+    # Derivation at 4000m (this RocksDB arm):
+    #   total process     4000m
+    #   - JVM metaspace    256m   (default)
+    #   - JVM overhead     400m   (10% of process, clamped 192m..1g)
+    #   = total Flink     3344m
+    #     - framework heap 128m + framework off-heap 128m
+    #     - network        334m   (10% of total Flink)
+    #     - managed       1338m   (40% of total Flink -> RocksDB block cache
+    #                              + write buffers; was only 690m at 2200m)
+    #     = task heap     1416m   (was 606m at 2200m)
+    #
+    # Why this matters for the paper: at 2200m RocksDB got a 690m block cache
+    # for a per-TM state footprint of ~137 MB (100k keys x 8192 B / 6 TMs)
+    # plus index/filter blocks, forcing avoidable compaction I/O and inflating
+    # the per-record state-access cost on the critical path. The Spark-RTM
+    # latency comparison hinges on Flink's hot path, so the baseline must not
+    # be handicapped by an under-sized budget.
+    taskmanager.memory.process.size: 4000m
+    # Checkpoint storage on EFS (durable across pod restarts).
+    state.checkpoints.dir: file:///mnt/flink/checkpoints-data
+    state.checkpoint-storage: filesystem
+    # Checkpoint tuning (must live inside config.yaml to be picked up by Flink):
+    execution.checkpointing.unaligned.enabled: true
+    execution.checkpointing.timeout: 5min
+    execution.checkpointing.tolerable-failed-checkpoints: 3
+    execution.checkpointing.min-pause: 1000ms
     #metrics.reporter.prom.class: org.apache.flink.metrics.prometheus.PrometheusReporter
     metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
     metrics.reporter.prom.interval: 10 SECONDS
     # gives metrics about inbound/outbound network queue lengths
     #taskmanager.network.detailed-metrics: true
-    # State:
-    #state.backend: hashmap
-    #state.backend: rocksdb
+    # State backend: RocksDB on the EFS-mounted checkpoint dir. The Flink default
+    # is `hashmap` (heap-only) — fine for tiny state but not comparable to
+    # KStreams (RocksDB by default) or Spark (RocksDBStateStoreProvider)
+    # given ShuffleBench's 20k-rule × many-key state.
+    state.backend.type: rocksdb
+    state.backend.incremental: true
     # Pipeline:
     pipeline.object-reuse: true
     pipeline.force-kryo: true
     pipeline.auto-type-registration: false
+    # No custom Kryo serializers are registered (the Flink 2.0 port dropped upstream's
+    # registration). Measured equivalent: Flink's generic Kryo writes the 8 KiB state
+    # in 8197 B / ~1.1 us per round trip vs 8198 B / ~1.1 us with the registered
+    # StateKyroSerializer (FlinkSerializationConfigTest).
     # Rest UI
     #rest.flamegraph.enabled: true
+    # Java 21 module access flags required by Flink runtime
+    env.java.opts.all: --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.ssl=ALL-UNNAMED --add-opens=java.base/sun.security.util=ALL-UNNAMED --add-opens=java.base/sun.net.util=ALL-UNNAMED --add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED
   log4j-console.properties: |+
     # This affects logging for both user code and Flink
     rootLogger.level = INFO
@@ -73,3 +114,6 @@ data:
     # Suppress the irrelevant (wrong) warnings from the Netty channel handler
     logger.netty.name = org.apache.flink.shaded.akka.org.jboss.netty.channel.DefaultChannelPipeline
     logger.netty.level = OFF
+  # Checkpoint tuning keys have been moved into config.yaml above.
+  # Do not place Flink config keys at this level — they would become
+  # ConfigMap data entries instead of being read by Flink.

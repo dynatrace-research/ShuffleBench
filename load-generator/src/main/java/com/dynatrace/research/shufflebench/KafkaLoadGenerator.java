@@ -42,6 +42,8 @@ public class KafkaLoadGenerator {
 
   private final Consumer<Record> callback; // May be null
 
+  private final KafkaSender.Partitioning partitioning;
+
   private final List<KafkaSender> openKafkaSenders = new ArrayList<>();
   private final List<RecordSource> openRecordSources = new ArrayList<>();
 
@@ -82,6 +84,34 @@ public class KafkaLoadGenerator {
           Map<String, String> kafkaProducerConfig,
           Consumer<Record> callback
   ) {
+    this(
+            seedString,
+            kafkaBootstrapServers,
+            kafkaTopic,
+            numSources,
+            shareKafkaSender,
+            recordsPerSecondAndSource,
+            recordSizeInBytes,
+            threadPoolSize,
+            kafkaProducerConfig,
+            callback,
+            KafkaSender.Partitioning.ROUND_ROBIN);
+  }
+
+  public KafkaLoadGenerator(
+          String seedString,
+          String kafkaBootstrapServers,
+          String kafkaTopic,
+          int numSources,
+          boolean shareKafkaSender,
+          int recordsPerSecondAndSource,
+          int recordSizeInBytes,
+          int threadPoolSize,
+          Map<String, String> kafkaProducerConfig,
+          Consumer<Record> callback,
+          KafkaSender.Partitioning partitioning
+  ) {
+    this.partitioning = partitioning;
     this.seedString = seedString;
     this.kafkaBootstrapServers = kafkaBootstrapServers;
     this.kafkaTopic = kafkaTopic;
@@ -96,7 +126,7 @@ public class KafkaLoadGenerator {
 
   public void startAsync() {
     final List<KafkaSender> kafkaSenders = IntStream.range(0, this.shareKafkaSender ? 1 : numSources)
-            .mapToObj(i -> new KafkaSender(this.kafkaBootstrapServers, this.kafkaTopic, this.kafkaProducerConfig, this.callback))
+            .mapToObj(i -> new KafkaSender(this.kafkaBootstrapServers, this.kafkaTopic, this.kafkaProducerConfig, this.callback, this.partitioning))
             .collect(Collectors.toList());
     for (int sourceId = 0; sourceId < numSources; sourceId++) {
       final long seed = Hashing.komihash4_3().hashStream().putString(seedString).putInt(sourceId).getAsLong();
@@ -145,7 +175,10 @@ public class KafkaLoadGenerator {
             config.getValue("num.records.per.source.second", Integer.class),
             config.getValue("record.size.bytes", Integer.class),
             config.getValue("thread.pool.size", Integer.class),
-            config.getOptionalValues("kafka.producer", String.class, String.class).orElse(Map.of())
+            config.getOptionalValues("kafka.producer", String.class, String.class).orElse(Map.of()),
+            null,
+            KafkaSender.Partitioning.parse(
+                    config.getOptionalValue("kafka.partitioning", String.class).orElse("round-robin"))
     );
     int executionTimeMs = config.getValue("execution.time.ms", Integer.class);
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {

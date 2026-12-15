@@ -1,0 +1,112 @@
+# efs-example-two-pods.yaml
+# ──────────────────────────────────────────────────────────────────────────
+# Demonstrates two pods (writer + reader) sharing a single EFS volume.
+# Both mount the SAME PVC with ReadWriteMany — proving that cross-pod
+# read/write works, which is exactly what Flink needs for checkpoints.
+#
+# Usage:
+#   kubectl apply -f efs-example-two-pods.yaml
+#
+# Verify:
+#   kubectl logs efs-reader          # should show timestamps written by efs-writer
+#   kubectl exec efs-reader -- ls -la /shared
+#
+# Clean up:
+#   kubectl delete -f efs-example-two-pods.yaml
+# ──────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: efs-example-pvc
+  labels:
+    purpose: efs-demo
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Pod 1 — Writer: appends a timestamped line every 5 seconds
+apiVersion: v1
+kind: Pod
+metadata:
+  name: efs-writer
+  labels:
+    purpose: efs-demo
+    role: writer
+spec:
+  containers:
+    - name: writer
+      image: busybox:1.36
+      command:
+        - sh
+        - -c
+        - |
+          echo "Writer started on $(hostname)" | tee /shared/log.txt
+          while true; do
+            echo "[$(date -Iseconds)] written by $(hostname)" >> /shared/log.txt
+            echo "Wrote line at $(date)"
+            sleep 5
+          done
+      volumeMounts:
+        - name: shared-efs
+          mountPath: /shared
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "64Mi"
+        limits:
+          cpu: "100m"
+          memory: "128Mi"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 9999                    # matches StorageClass uid
+        allowPrivilegeEscalation: false
+  volumes:
+    - name: shared-efs
+      persistentVolumeClaim:
+        claimName: efs-example-pvc
+  restartPolicy: Always
+---
+# Pod 2 — Reader: tails the file that the writer is appending to
+apiVersion: v1
+kind: Pod
+metadata:
+  name: efs-reader
+  labels:
+    purpose: efs-demo
+    role: reader
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.36
+      command:
+        - sh
+        - -c
+        - |
+          echo "Reader started on $(hostname), waiting for data …"
+          # Wait until the writer has created the file
+          while [ ! -f /shared/log.txt ]; do sleep 1; done
+          echo "=== File found! Reading … ==="
+          tail -f /shared/log.txt
+      volumeMounts:
+        - name: shared-efs
+          mountPath: /shared
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "64Mi"
+        limits:
+          cpu: "100m"
+          memory: "128Mi"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 9999                    # same uid — proves shared access
+        allowPrivilegeEscalation: false
+  volumes:
+    - name: shared-efs
+      persistentVolumeClaim:
+        claimName: efs-example-pvc
+  restartPolicy: Always

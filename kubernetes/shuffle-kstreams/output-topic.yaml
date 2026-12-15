@@ -9,3 +9,6 @@ spec:
   replicas: 1
   config:
     message.timestamp.type: LogAppendTime
+    # Mirror the Spark retention (same reasoning as shuffle-flink/output-topic.yaml).
+    retention.ms: "600000"
+    retention.bytes: "21474836480"

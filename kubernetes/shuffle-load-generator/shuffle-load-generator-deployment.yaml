@@ -7,7 +7,15 @@ spec:
   selector:
     matchLabels:
       app: shuffle-load-generator
-  replicas: 4
+  # Cost-aware baseline for current 4w sweeps:
+  #   - 1 loadgen pod per loadgen node (3500m CPU on 4-vCPU loadgen nodes).
+  #   - single-source semantics: load_value = msg/s per pod.
+  #   - aggregate offered load = replicas * load_value.
+  #   - Frameworks at 4w cap well under 500k msg/s aggregate, so 4 pods are
+  #     enough headroom (e.g. 4 × 50k = 200k easily covers Spark RTM 4w; raise
+  #     load_value per pod for Flink/KStreams sweeps that push higher rates).
+  #   - Halve cost vs. previous 8-pod setup.
+  replicas: 2
   template:
     metadata:
       labels:
@@ -16,7 +24,8 @@ spec:
       terminationGracePeriodSeconds: 0
       containers:
         - name: shuffle-load-generator
-          image: ghcr.io/dynatrace-research/shufflebench/load-generator:latest
+          # round-robin-v1 = KafkaSender explicit round-robin partitioning (KAFKA_PARTITIONING).
+          image: your.registry.example/shufflebench/load-generator:round-robin-v1
           env:
             - name: SEED_STRING
               valueFrom:
@@ -24,9 +33,57 @@ spec:
                   fieldPath: metadata.name
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: "theodolite-kafka-kafka-bootstrap:9092"
+            - name: KAFKA_TOPIC
+              value: "input"
+            - name: NUM_SOURCES
+              value: "1"
+            - name: SHARE_KAFKA_PRODUCER_AMONG_SOURCES
+              value: "true"
             - name: THREAD_POOL_SIZE
               value: "4"
             - name: "NUM_RECORDS_PER_SOURCE_SECOND"
-              value: "250000"
+              value: "50000"
             - name: "RECORD_SIZE_BYTES"
               value: "1024"
+            # Kafka producer tuning for high-throughput load generation.
+            - name: "KAFKA_PRODUCER__ACKS__"
+              value: "1"
+            - name: "KAFKA_PRODUCER__COMPRESSION_TYPE__"
+              value: "lz4"
+            - name: "KAFKA_PRODUCER__LINGER_MS__"
+              value: "10"
+            - name: "KAFKA_PRODUCER__BATCH_SIZE__"
+              value: "262144"
+            - name: "KAFKA_PRODUCER__BUFFER_MEMORY__"
+              value: "536870912"
+            # Disable adaptive partitioning (KIP-794, default since Kafka 3.3).
+            # With null-key records the adaptive partitioner biases traffic toward
+            # partitions on faster-acking brokers. With 2 brokers and an odd
+            # partition count (= worker count), leadership is unbalanced (e.g. 3/2),
+            # so it persistently overloads the partitions on the lighter broker by
+            # ~15%. In an SLO test (partitions = workers, one consumer per
+            # partition) that skew inflates the measured min-workers result. Setting
+            # this to false removed most of that skew, but NOT all of it: see
+            # KAFKA_PARTITIONING below. Kept so kafka-default mode stays reproducible.
+            - name: "KAFKA_PRODUCER__PARTITIONER_ADAPTIVE_PARTITIONING_ENABLE__"
+              value: "false"
+            # Explicit round-robin partition assignment in KafkaSender. Kafka's sticky
+            # partitioner, even with adaptive mode off, stays on a partition up to
+            # 2x batch.size when its last batch isn't full yet, so partitions on a
+            # faster-draining broker still get more per visit. Measured with 5 input
+            # partitions on 3 brokers (2/2/1 leaders): the partition alone on its
+            # broker received ~10% more input in every run, and capacity results at
+            # worker counts not divisible by 3 depended on it. round-robin gives each
+            # partition exactly 1/N of the records. kafka-default restores the old
+            # behaviour.
+            - name: KAFKA_PARTITIONING
+              value: "round-robin"
+          resources:
+            requests:
+              cpu: 3500m
+              memory: 6Gi
+            limits:
+              cpu: 3500m
+              memory: 6Gi
+      nodeSelector:
+        type: loadgen

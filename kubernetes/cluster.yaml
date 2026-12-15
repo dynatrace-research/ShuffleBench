@@ -1,39 +1,110 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/weaveworks/eksctl/main/pkg/apis/eksctl.io/v1alpha5/assets/schema.json
 
+# Example EKS cluster (eksctl) with the node groups and instance types of the paper (Table 1).
+# The node counts here are a starting point: scale the node groups to the configuration you want to
+# run (number of workers W, brokers, load generators), e.g. with `eksctl scale nodegroup` or
+# scripts/scale-cluster.sh.
+
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 
 metadata:
   name: shufflebench
   region: us-east-1
+  version: "1.35"
+
+
+upgradePolicy:
+  supportType: STANDARD
+
+# Required for IRSA — lets EKS addons (EFS/EBS CSI) assume IAM roles via
+# Kubernetes service accounts instead of broad node-level permissions.
+iam:
+  withOIDC: true
 
 nodeGroups:
+  # Theodolite operator, Prometheus, Grafana, kafka-client, kcat, etc.
   - name: infra
+    amiFamily: AmazonLinux2023
     labels:
       type: infra
     instanceType: m6i.xlarge
-    desiredCapacity: 4
+    minSize: 1
+    desiredCapacity: 3
+    maxSize: 6
     iam:
       withAddonPolicies:
         ebs: true
+        efs: true
+
+  # Load generators (1 pod per node).
+  - name: loadgen
+    amiFamily: AmazonLinux2023
+    labels:
+      type: loadgen
+    instanceType: m6in.xlarge
+    availabilityZones: ['us-east-1a']
+    desiredCapacity: 2
+    iam:
+      withAddonPolicies:
+        ebs: true
+        efs: true
+
+  # Manager / driver node (Flink JobManager, Spark master+driver).
+  - name: manager
+    amiFamily: AmazonLinux2023
+    labels:
+      type: manager
+    instanceType: m6i.large
+    availabilityZones: ['us-east-1a']
+    desiredCapacity: 1
+    iam:
+      withAddonPolicies:
+        ebs: true
+        efs: true
+
+  # System Under Test: 1 worker pod per node (cloud-native pattern; mirrors
+  # ShuffleBench paper topology with modernised silicon).
+  # m6in.large = 1 physical core / 2 vCPU, 8 GiB RAM (~7104Mi allocatable after
+  # kubelet/system reserves). The m6in family is the
+  # network/EBS-optimised variant of m6i, which is why it is used for every
+  # bandwidth-sensitive role (sut, loadgen, kafka) but not for infra/manager.
   - name: sut
+    amiFamily: AmazonLinux2023
     labels:
       type: sut
-    instanceType: m6i.xlarge
-    desiredCapacity: 3
+    instanceType: m6in.large
+    availabilityZones: ['us-east-1a']
+    minSize: 2
+    desiredCapacity: 4
+    maxSize: 12
+    volumeSize: 30
+    volumeType: gp3
     iam:
       withAddonPolicies:
         ebs: true
+        efs: true
+
+  # Strimzi Kafka brokers — main cluster (input + output topics).
   - name: kafka
+    amiFamily: AmazonLinux2023
     labels:
       type: kafka
-    #instanceType: m6i.large
-    instanceType: m6i.2xlarge
+    instanceType: m6in.2xlarge
+    availabilityZones: ['us-east-1a']
     desiredCapacity: 3
+    minSize: 1
+    maxSize: 8
     volumeSize: 80
+    volumeType: gp3
     iam:
       withAddonPolicies:
         ebs: true
+        efs: true
+
+  # The intermediate topic of the two-query Spark variant (input-shuffle) lives on the main brokers.
+
+availabilityZones: ['us-east-1a', 'us-east-1b'] # Has to be >= 2
 
 addons:
   - name: aws-ebs-csi-driver
@@ -42,3 +113,8 @@ addons:
         enabled: true
       node:
         legacyXFS: true
+
+  - name: aws-efs-csi-driver
+    attachPolicyARNs:
+      - arn:aws:iam::aws:policy/service-role/AmazonEFSCSIDriverPolicy
+    resolveConflicts: overwrite

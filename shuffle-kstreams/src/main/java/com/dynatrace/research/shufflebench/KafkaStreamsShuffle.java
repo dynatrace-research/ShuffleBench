@@ -1,6 +1,7 @@
 package com.dynatrace.research.shufflebench;
 
 import com.dynatrace.research.shufflebench.consumer.AdvancedStateConsumer;
+import com.dynatrace.research.shufflebench.consumer.ConsumerEvent;
 import com.dynatrace.research.shufflebench.consumer.StatefulConsumer;
 import com.dynatrace.research.shufflebench.matcher.MatcherService;
 import com.dynatrace.research.shufflebench.matcher.SimpleMatcherService;
@@ -64,9 +65,32 @@ public class KafkaStreamsShuffle {
     final StatefulConsumerProcessor.StoreType storeType
             = StatefulConsumerProcessor.StoreType.fromName(config.getValue("kafkastreams.store.type", String.class));
 
-    final StatefulConsumer consumer = new AdvancedStateConsumer("counter", outputRate, stateSizeBytes, initCountRandom, initCountSeed);
+    // "stateful" (default): matcher -> repartition -> stateful counter. "filter": the
+    // stateless study's selective forward (one sub-topology: no repartition topic, no
+    // state store, no changelog). Set with PROCESSING_MODE; client settings are the same.
+    final String processingMode =
+        config.getOptionalValue("processing.mode", String.class).orElse("stateful");
 
     final StreamsBuilder builder = new StreamsBuilder();
+    if ("filter".equalsIgnoreCase(processingMode)) {
+      LOGGER.info("Building Kafka Streams topology in stateless FILTER mode.");
+      // FilterForward holds only immutable fields (AdvancedStateConsumer: final fields,
+      // stateless hasher), so one instance is safe to share across stream threads.
+      final FilterForward filter =
+          new FilterForward(matcherService, stateSizeBytes, initCountRandom, initCountSeed);
+      builder.stream(kafkaInputTopic, Consumed.with(Serdes.ByteArray(), new RecordSerde()))
+          .processValues(TimestampAssignerProcessor<byte[]>::new)
+          .flatMap((k, v) -> {
+            final List<KeyValue<String, ConsumerEvent>> out = new ArrayList<>(1);
+            filter.apply(v).ifPresent(out::add);
+            return out;
+          })
+          .to(kafkaOutputTopic, Produced.with(Serdes.String(), new ConsumerEventSerde()));
+      this.kafkaStreamsApp = new KafkaStreams(builder.build(), props);
+      return;
+    }
+    LOGGER.info("Building Kafka Streams topology in STATEFUL mode.");
+    final StatefulConsumer consumer = new AdvancedStateConsumer("counter", outputRate, stateSizeBytes, initCountRandom, initCountSeed);
     builder.stream(kafkaInputTopic, Consumed.with(Serdes.ByteArray(), new RecordSerde()))
         .processValues(TimestampAssignerProcessor<byte[]>::new)
         .flatMap((k, v) -> createIterable(matcherService

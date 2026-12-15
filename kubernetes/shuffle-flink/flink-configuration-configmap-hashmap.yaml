@@ -1,0 +1,155 @@
+# ─────────────────────────────────────────────────────────────────────────
+# Flink ABLATION arm: HashMapStateBackend (heap state) instead of RocksDB.
+#
+# Deliberately carries the SAME ConfigMap name (`flink-config`) as
+# flink-configuration-configmap.yaml, so the two files are mutually exclusive
+# arms of one experiment — applying either overwrites the other.
+#
+#   switch TO this arm:
+#     kubectl apply -f kubernetes/shuffle-flink/flink-configuration-configmap-hashmap.yaml
+#     kubectl rollout restart deploy/flink-jobmanager deploy/flink-taskmanager
+#
+#   switch BACK to the rocksdb baseline:
+#     kubectl apply -f kubernetes/shuffle-flink/flink-configuration-configmap.yaml
+#     kubectl rollout restart deploy/flink-jobmanager deploy/flink-taskmanager
+#
+# A ConfigMap change does NOT restart pods on its own — the rollout restart is
+# required or the TMs keep running the previous arm's config. Verify which arm
+# is live before trusting a measurement:
+#     kubectl exec deploy/flink-taskmanager -- grep -E 'state.backend.type|managed.fraction|process.size' /opt/flink/conf/config.yaml
+#
+# Everything else (checkpoint cadence, EFS checkpoint dir, at-least-once,
+# Kafka source/sink, slot count, pod resources) is identical to the baseline.
+# ─────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flink-config
+  labels:
+    app: flink
+data:
+  config.yaml: |+
+    jobmanager.rpc.address: flink-jobmanager
+    taskmanager.numberOfTaskSlots: 1
+    blob.server.port: 6124
+    jobmanager.rpc.port: 6123
+    taskmanager.rpc.port: 6122
+    queryable-state.proxy.ports: 6125
+    jobmanager.memory.process.size: 4Gb
+    # TaskManager memory budget. The pod requests/limits 4608Mi (see
+    # taskmanager-deployment.yaml), so the previous 2200m left ~2.4 GiB of the
+    # allocation unused. 4000m is ~87% of the cgroup limit — the usual
+    # Flink-on-K8s guidance — leaving ~600 MiB of slack for allocations Flink
+    # does not account for (RocksDB iterators / compaction buffers, native
+    # libs, the entrypoint shell).
+    #
+    # Derivation at 4000m (this hashmap arm):
+    #   total process     4000m
+    #   - JVM metaspace    256m   (default)
+    #   - JVM overhead     400m   (10% of process, clamped 192m..1g)
+    #   = total Flink     3344m
+    #     - framework heap 128m + framework off-heap 128m
+    #     - network        334m   (10% of total Flink)
+    #     - managed          0m   (see managed.fraction below)
+    #     = task heap     2754m   <- keyed state now lives HERE
+    #
+    # Per-TM state footprint is ~137 MB at 6 TMs / ~205 MB at 4 TMs
+    # (100k keys x 8192 B), so 2754m of task heap is comfortable even at the
+    # small end of the worker sweep. Watch GC time in the Flink UI anyway:
+    # unlike RocksDB (off-heap, managed), every state byte is now a live
+    # on-heap object competing with per-record allocation.
+    taskmanager.memory.process.size: 4000m
+    # Managed memory is used ONLY by RocksDB (block cache + write buffers) and
+    # by batch operators. Under HashMapStateBackend it is pure dead weight, so
+    # reclaim all of it for the task heap where the state actually lives.
+    # Without this, 1338m would sit idle while the state competes for 1416m.
+    taskmanager.memory.managed.fraction: 0.0
+    # Checkpoint storage on EFS (durable across pod restarts).
+    state.checkpoints.dir: file:///mnt/flink/checkpoints-data
+    state.checkpoint-storage: filesystem
+    # Checkpoint tuning (must live inside config.yaml to be picked up by Flink):
+    execution.checkpointing.unaligned.enabled: true
+    execution.checkpointing.timeout: 5min
+    execution.checkpointing.tolerable-failed-checkpoints: 3
+    execution.checkpointing.min-pause: 1000ms
+    #metrics.reporter.prom.class: org.apache.flink.metrics.prometheus.PrometheusReporter
+    metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+    metrics.reporter.prom.interval: 10 SECONDS
+    # gives metrics about inbound/outbound network queue lengths
+    #taskmanager.network.detailed-metrics: true
+    # State backend: HashMapStateBackend — keyed state lives as live Java
+    # objects on the TM task heap. A ValueState.value() is a map lookup that
+    # returns an object reference, with NO serialization on read or write.
+    # That is structurally the same state access as the Spark RTM-native
+    # counter's `stateByKey.get(matchKey)` / `.put(...)`
+    # (RtmNativeStatefulCounterFunction.java).
+    #
+    # This is the ABLATION arm, not the deployable default. Its only purpose is
+    # to remove the state-backend variable from the Flink-vs-Spark-RTM
+    # comparison, so the remaining difference is the shuffle transport
+    # (Flink keyBy vs Spark's Kafka repartition hop) rather than
+    # RocksDB-vs-heap. Compare against the rocksdb arm in
+    # flink-configuration-configmap.yaml.
+    state.backend.type: hashmap
+    # Incremental checkpointing is a RocksDB-only feature and is silently
+    # ignored under HashMapStateBackend — checkpoints become FULL snapshots.
+    # Set false to make that explicit rather than implying it has an effect.
+    # Note this is PARITY with the Spark arm, not a handicap:
+    # RtmNativeStateSnapshotter also writes a full map snapshot every 2 s.
+    state.backend.incremental: false
+    # Pipeline:
+    pipeline.object-reuse: true
+    pipeline.force-kryo: true
+    pipeline.auto-type-registration: false
+    # Rest UI
+    #rest.flamegraph.enabled: true
+    # Java 21 module access flags required by Flink runtime
+    env.java.opts.all: --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.ssl=ALL-UNNAMED --add-opens=java.base/sun.security.util=ALL-UNNAMED --add-opens=java.base/sun.net.util=ALL-UNNAMED --add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED
+  log4j-console.properties: |+
+    # This affects logging for both user code and Flink
+    rootLogger.level = INFO
+    rootLogger.appenderRef.console.ref = ConsoleAppender
+    #rootLogger.appenderRef.rolling.ref = RollingFileAppender
+
+    # Uncomment this if you want to _only_ change Flink's logging
+    #logger.flink.name = org.apache.flink
+    #logger.flink.level = INFO
+
+    # The following lines keep the log level of common libraries/connectors on
+    # log level INFO. The root logger does not override this. You have to manually
+    # change the log levels here.
+    logger.akka.name = akka
+    logger.akka.level = INFO
+    logger.kafka.name= org.apache.kafka
+    logger.kafka.level = INFO
+    logger.hadoop.name = org.apache.hadoop
+    logger.hadoop.level = INFO
+    logger.zookeeper.name = org.apache.zookeeper
+    logger.zookeeper.level = INFO
+
+    # Log all infos to the console
+    appender.console.name = ConsoleAppender
+    appender.console.type = CONSOLE
+    appender.console.layout.type = PatternLayout
+    appender.console.layout.pattern = %d{yyyy-MM-dd HH:mm:ss,SSS} %-5p %-60c %x - %m%n
+
+    # Log all infos in the given rolling file
+    #appender.rolling.name = RollingFileAppender
+    #appender.rolling.type = RollingFile
+    #appender.rolling.append = false
+    #appender.rolling.fileName = ${sys:log.file}
+    #appender.rolling.filePattern = ${sys:log.file}.%i
+    #appender.rolling.layout.type = PatternLayout
+    #appender.rolling.layout.pattern = %d{yyyy-MM-dd HH:mm:ss,SSS} %-5p %-60c %x - %m%n
+    #appender.rolling.policies.type = Policies
+    #appender.rolling.policies.size.type = SizeBasedTriggeringPolicy
+    #appender.rolling.policies.size.size=100MB
+    #appender.rolling.strategy.type = DefaultRolloverStrategy
+    #appender.rolling.strategy.max = 10
+
+    # Suppress the irrelevant (wrong) warnings from the Netty channel handler
+    logger.netty.name = org.apache.flink.shaded.akka.org.jboss.netty.channel.DefaultChannelPipeline
+    logger.netty.level = OFF
+  # Checkpoint tuning keys have been moved into config.yaml above.
+  # Do not place Flink config keys at this level — they would become
+  # ConfigMap data entries instead of being read by Flink.

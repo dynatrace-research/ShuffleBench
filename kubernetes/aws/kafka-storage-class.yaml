@@ -4,15 +4,17 @@ metadata:
   name: kafka
   annotations:
     storageclass.kubernetes.io/is-default-class: "false"
-provisioner: kubernetes.io/aws-ebs
-#provisioner: ebs.csi.aws.com
+provisioner: ebs.csi.aws.com
 parameters:
+  tagSpecification_1: "Name=shufflebench"
+  tagSpecification_2: "dt_owner_email=owner@example.com"
   type: gp3
-  fsType: xfs
-  #csi.storage.k8s.io/fstype: xfs
+  fsType: ext4
   iops: "16000"
-  throughput: "1000" #MiB/s
-  #encrypted: "true"
-#reclaimPolicy: Retain #Delete
+  throughput: "1000" # MiB/s
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
+# Allows `kubectl patch pvc ... spec.resources.requests.storage` to grow a
+# broker volume in place. Without this, changing strimzi.kafka.storage.size in
+# values.yaml requires tearing the cluster down to reprovision the PVCs.
+allowVolumeExpansion: true

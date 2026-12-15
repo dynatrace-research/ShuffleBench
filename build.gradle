@@ -1,0 +1,34 @@
+allprojects {
+    group = 'com.dynatrace'
+    version = '1.0-SNAPSHOT'
+
+    repositories {
+        mavenCentral()
+    }
+}
+
+subprojects {
+    plugins.withId('java') {
+        java {
+            toolchain {
+                languageVersion.set(JavaLanguageVersion.of(Integer.parseInt(javaVersion.toString())))
+            }
+            withJavadocJar()
+            withSourcesJar()
+        }
+
+        testing {
+            suites {
+                test {
+                    useJUnitJupiter(junitVersion.toString())
+                }
+            }
+        }
+
+        tasks.withType(Javadoc).configureEach {
+            if (options instanceof org.gradle.external.javadoc.StandardJavadocDocletOptions) {
+                options.addStringOption('Xdoclint:none', '-quiet')
+            }
+        }
+    }
+}

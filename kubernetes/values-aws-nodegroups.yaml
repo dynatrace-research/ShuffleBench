@@ -1,0 +1,102 @@
+kafkaClient:
+  nodeSelector:
+    type: infra
+
+kcat:
+  nodeSelector:
+    type: infra
+
+strimzi-kafka-operator:
+  nodeSelector:
+    type: infra
+
+strimzi:
+  kafka:
+    # storage is NOT set here — kept as the single source of truth in
+    # values.yaml. This file used to duplicate it at a stale 1000Gi, which
+    # silently overrode values.yaml's size on every `helm upgrade` because
+    # install-theodolite.sh loads this file last in the -f chain.
+    template:
+      pod:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+              - matchExpressions:
+                - key: type
+                  operator: In
+                  values:
+                  - kafka
+          # One broker per node (ported from the filter branch): co-located
+          # brokers share the node's EBS bandwidth and CPU, which silently
+          # halves effective ingest capacity.
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  strimzi.io/name: theodolite-kafka-kafka
+              topologyKey: kubernetes.io/hostname
+  zookeeper:
+    template:
+      pod:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+              - matchExpressions:
+                - key: type
+                  operator: In
+                  values:
+                  - infra
+  topicOperator:
+    template:
+      pod:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+              - matchExpressions:
+                - key: type
+                  operator: In
+                  values:
+                  - infra
+  kafkaExporter:
+    template:
+      pod:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+              - matchExpressions:
+                - key: type
+                  operator: In
+                  values:
+                  - infra
+
+kube-prometheus-stack:
+  prometheusOperator:
+    nodeSelector:
+      type: infra
+  grafana:
+    nodeSelector:
+      type: infra
+  prometheus:
+    monitor:
+      enabled: true
+      relabelings:
+        - sourceLabels: [ __meta_kubernetes_endpoint_node_name ]
+          targetLabel: node
+    prometheusSpec:
+      nodeSelector:
+        type: infra
+
+prometheus:
+  nodeSelector:
+    type: infra
+
+operator:
+  nodeSelector:
+    type: infra
+#  resultsVolume:
+#    persistent:
+#      enabled: true

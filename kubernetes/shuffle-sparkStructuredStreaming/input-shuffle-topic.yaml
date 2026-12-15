@@ -1,0 +1,39 @@
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: input-shuffle
+  labels:
+    # Hosted on the main brokers, with input and output, as
+    # Kafka Streams' repartition and changelog topics are.
+    strimzi.io/cluster: theodolite-kafka
+spec:
+  # Intermediate topic shared by two stateful modes, with DIFFERENT semantics:
+  #
+  #   rtm-native-shuffle       stage 1 writes keyed by matchKey; stage 2 consumes
+  #                            one Spark task per partition and keeps in-heap
+  #                            state, so the Kafka hash partitioner IS the
+  #                            shuffle. MUST match the partition count of
+  #                            `input` or the co-partitioning contract breaks.
+  #   rtm-filter-mb-aggregate  stage 1 writes pass-through: Spark task i -> this
+  #                            topic's partition i (key present in the record but
+  #                            not used for routing), so the hop performs no
+  #                            repartitioning. Stage 2's transformWithState forces
+  #                            its own Spark Exchange, so this topic is only a
+  #                            decoupling buffer. Relies on the same
+  #                            partitions-equal-`input` contract as the mode
+  #                            above, for a different reason: the identity task ->
+  #                            partition mapping needs one partition per stage-1
+  #                            task.
+  partitions: 4
+  replicas: 1
+  config:
+    message.timestamp.type: LogAppendTime
+    # Stage 2 uses startingOffsets=latest on first start, but on checkpoint-based
+    # restarts Spark seeks to the saved Kafka offset, which must still be available.
+    # With the RocksDB arm's historical crash/restart cycles each restart takes
+    # 3-5 min, so 2 min was too short: committed offsets expired before the consumer
+    # came back, causing OffsetOutOfRangeException that killed the driver.
+    # 15 min gives 3x restart headroom. The 20 GB bytes limit still bounds disk.
+    retention.ms: "900000"
+    retention.bytes: "21474836480"
+

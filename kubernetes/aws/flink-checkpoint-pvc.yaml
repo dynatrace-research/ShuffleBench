@@ -1,0 +1,21 @@
+# flink-checkpoint-pvc.yaml — Shared volume for Flink checkpoint data
+# ──────────────────────────────────────────────────────────────────────────
+# ReadWriteMany lets the JobManager and all TaskManagers mount the same
+# volume simultaneously.  EFS is elastic, so the 10Gi request is a
+# formality — you are not capped at 10 GiB.
+# ──────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: flink-checkpoint-pvc
+  labels:
+    app: flink
+    purpose: checkpoints
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 10Gi
+

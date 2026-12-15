@@ -1,0 +1,158 @@
+{{- if .Values.operator.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "theodolite.fullname" . }}-operator
+spec:
+  selector:
+    matchLabels:
+      app: {{ include "theodolite.fullname" . }}
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: {{ include "theodolite.fullname" . }}
+      {{- with .Values.operator.podAnnotations }}
+      annotations:
+      {{ toYaml . | indent 2 }}
+      {{- end }}
+    spec:
+      terminationGracePeriodSeconds: 0
+      serviceAccountName:  {{ include "theodolite.serviceAccountName" . }}
+      securityContext:
+        runAsUser: 0 # Set the permissions for write access to the volumes.
+      initContainers:
+        # Gate the operator behind PROVEN-DURABLE CRD storage readiness.
+        #
+        # Root cause: on EKS, a freshly-registered CRD returns HTTP 429
+        # "storage is (re)initializing" intermittently for up to ~1 min AFTER
+        # the first successful GET — the storage layer re-initialises several
+        # times. The v0.9.0 operator has no retry: the first 429 during
+        # startup (ClusterSetup.clearClusterState) throws, kills the reconcile
+        # thread, and the container then sits "Running" but idle forever.
+        #
+        # A single successful GET is therefore NOT proof of readiness. We
+        # require STREAK_REQUIRED consecutive clean GETs (spaced POLL_INTERVAL
+        # apart) for EACH CRD — any 429 resets the streak — then wait an extra
+        # SAFETY_MARGIN. This proves storage is durably stable before the
+        # no-retry operator ever queries it.
+        - name: wait-for-crd-storage
+          image: bitnami/kubectl:latest
+          command:
+            - sh
+            - -c
+            - |
+              NS="{{ .Release.Namespace }}"
+              STREAK_REQUIRED=8      # consecutive clean GETs required
+              POLL_INTERVAL=2        # seconds between GETs
+              MAX_ATTEMPTS=150       # hard ceiling (~5 min) before giving up
+              SAFETY_MARGIN=30       # extra settle time after both CRDs pass
+
+              for CRD in executions.theodolite.rocks benchmarks.theodolite.rocks; do
+                echo "Gating on ${CRD}: need ${STREAK_REQUIRED} consecutive clean reads..."
+                streak=0
+                attempts=0
+                while [ "${streak}" -lt "${STREAK_REQUIRED}" ]; do
+                  attempts=$((attempts + 1))
+                  if [ "${attempts}" -gt "${MAX_ATTEMPTS}" ]; then
+                    echo "ERROR: ${CRD} never reached ${STREAK_REQUIRED} consecutive clean reads within limit" >&2
+                    exit 1
+                  fi
+                  ERR="$(kubectl get "${CRD}" -n "${NS}" 2>&1 >/dev/null || true)"
+                  if [ -z "${ERR}" ] || echo "${ERR}" | grep -q "No resources found"; then
+                    streak=$((streak + 1))
+                    echo "  ${CRD}: clean read ${streak}/${STREAK_REQUIRED}"
+                  else
+                    if [ "${streak}" -gt 0 ]; then
+                      echo "  ${CRD}: 429/error after ${streak} clean reads -> streak RESET (${ERR})"
+                    fi
+                    streak=0
+                  fi
+                  sleep "${POLL_INTERVAL}"
+                done
+                echo "${CRD}: storage durably stable."
+              done
+
+              echo "Both CRDs durably stable. Final ${SAFETY_MARGIN}s settle margin..."
+              sleep "${SAFETY_MARGIN}"
+              echo "Gate complete — starting operator."
+      containers:
+        - name: theodolite
+          image: "{{ .Values.operator.image }}:{{ .Values.operator.imageTag }}"
+          imagePullPolicy: "{{ .Values.operator.imagePullPolicy }}"
+          env:
+            - name: NAMESPACE
+              value: {{ .Release.Namespace }}
+            - name: MODE
+              value: operator
+            - name: RESULTS_FOLDER
+              value: "/deployments/results"
+          volumeMounts:
+            - name: theodolite-results-volume
+              mountPath: "/deployments/results"
+          {{- with .Values.operator.resources}}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end}}
+        {{- if .Values.operator.sloChecker.generic.enabled }}
+        - name: slo-checker-generic
+          image: "{{ .Values.operator.sloChecker.generic.image }}:{{ .Values.operator.sloChecker.generic.imageTag }}"
+          imagePullPolicy: "{{ .Values.operator.sloChecker.generic.imagePullPolicy }}"
+          ports:
+          - containerPort: 8082
+            name: analysis
+          env:
+          - name: PORT
+            value: "8082"
+          - name: LOG_LEVEL
+            value: INFO
+          {{- with .Values.operator.sloChecker.generic.resources}}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end}}
+        {{- end }}
+        {{- if .Values.operator.sloChecker.lagTrend.enabled }}
+        - name: lag-trend-slo-checker
+          image: "{{ .Values.operator.sloChecker.lagTrend.image }}:{{ .Values.operator.sloChecker.lagTrend.imageTag }}"
+          imagePullPolicy: "{{ .Values.operator.sloChecker.lagTrend.imagePullPolicy }}"
+          ports:
+          - containerPort: 80
+            name: analysis
+          env:
+          - name: LOG_LEVEL
+            value: INFO
+          {{- with .Values.operator.sloChecker.lagTrend.resources}}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end}}
+        {{- end }}
+        {{- if .Values.operator.resultsVolume.accessSidecar.enabled }}
+        - name: results-access
+          image: busybox:stable
+          image: "{{ .Values.operator.resultsVolume.accessSidecar.image }}:{{ .Values.operator.resultsVolume.accessSidecar.imageTag }}"
+          imagePullPolicy: "{{ .Values.operator.resultsVolume.accessSidecar.imagePullPolicy }}"
+          command:
+          - sh
+          - -c
+          - exec tail -f /dev/null
+          volumeMounts:
+          - mountPath: /results
+            name: theodolite-results-volume
+          {{- with .Values.operator.resultsVolume.accessSidecar.resources}}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end}}
+        {{- end }}
+      volumes:
+      - name: theodolite-results-volume
+        {{- if .Values.operator.resultsVolume.persistent.enabled }}
+        persistentVolumeClaim:
+          claimName: {{ include "theodolite.resultsClaimName" . | quote }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+      {{ toYaml . | indent 2 }}
+      {{- end }}
+{{- end }}

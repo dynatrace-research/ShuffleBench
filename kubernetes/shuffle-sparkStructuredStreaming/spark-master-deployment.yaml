@@ -12,36 +12,319 @@ spec:
       labels:
         component: spark-master
     spec:
+      # Kill old pods at once when Theodolite tears a repetition down, as for the
+      # Flink JobManager/TaskManagers. With the default 30 s
+      # grace period the old master kept running while the new one started; with
+      # no ready master, kube-proxy routes to terminating endpoints, so new workers
+      # registered with the OLD master, lost it, and rejoined the new one only
+      # minutes later (Real-Time Mode: driver restarts on too few task slots;
+      # micro-batch: runs on part of its workers).
+      terminationGracePeriodSeconds: 0
+      # Wipe the EFS-backed checkpoints at pod creation so each new Theodolite
+      # run starts from a clean slate. Init containers run only when a pod is
+      # *created*; if the kubelet later restarts the spark-submit container in
+      # place (BackOff), the checkpoints are preserved and the driver resumes
+      # from them -> container restarts now recover for every Spark arm
+      # (neither the driver nor the spark-submit script wipes them any more).
+      #
+      # MUST also wipe rtm-state: /tmp/spark is the shared EFS PVC, so the
+      # rtm-native snapshot directory (SPARK_RTM_NATIVE_SNAPSHOT_DIR, default
+      # /tmp/spark/rtm-state) SURVIVES between Theodolite runs. Without this a
+      # run could silently resume from the PREVIOUS experiment's aggregation
+      # state and report corrupted counts. checkpoint-counter (stage 2 offsets
+      # + Spark state store) and checkpoint-aggregator (rtm-filter-mb-aggregate)
+      # are wiped here for the same reason.
+      # Workers gate on spark-master:7077, so this wipe always completes before
+      # any executor task can touch these paths.
+      initContainers:
+        - name: wipe-checkpoint
+          image: busybox:1.36
+          command: ["sh","-c","rm -rf /tmp/spark/checkpoint /tmp/spark/checkpoint-counter /tmp/spark/checkpoint-aggregator /tmp/spark/rtm-state /tmp/spark/rtm-rocksdb /tmp/spark/.??* 2>/dev/null; echo 'checkpoint + counter-checkpoint + aggregator-checkpoint + rtm-state + rtm-rocksdb wiped'"]
+          volumeMounts:
+            - name: shared-data
+              mountPath: /tmp/spark
       containers:
         - name: spark-master
-          image: ghcr.io/dynatrace-research/shufflebench/shuffle-spark:latest
+          # Image tags of the study: evaluation/latency-cost/README.md (Images).
+          image: your.registry.example/shufflebench/shuffle-spark:spark4.3.0-v8
+          imagePullPolicy: Always
           command: ["/spark-master"]
           ports:
             - containerPort: 7077
+              name: spark
             - containerPort: 8080
+              name: webui
           resources:
             limits:
               memory: 1Gi
               cpu: 300m
+
         - name: spark-submit
-          image: ghcr.io/dynatrace-research/shufflebench/shuffle-spark:latest
+          # MUST stay identical to the spark-master container's image above:
+          # spark-submit builds the driver classpath the workers then execute
+          # against, so a tag mismatch silently mixes code versions.
+          image: your.registry.example/shufflebench/shuffle-spark:spark4.3.0-v8
+          imagePullPolicy: Always
           env:
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: "theodolite-kafka-kafka-bootstrap:9092"
-            - name: MATCHER_ZIPF_NUM_RULES
-              value: "1000000"
+            # Bootstrap address of the intermediate input-shuffle topic. It is
+            # the main cluster, as for Kafka Streams'
+            # internal topics; the 4.1.1 study used the dedicated
+            # theodolite-kafka-intermediate cluster (kafka-intermediate nodes).
+            - name: KAFKA_SHUFFLE_BOOTSTRAP_SERVERS
+              value: "theodolite-kafka-kafka-bootstrap:9092"
+            - name: USE_MICROPROFILE_CONFIG
+              value: "true"
+            - name: KAFKA_TOPIC_INPUT
+              value: "input"
+            - name: KAFKA_TOPIC_OUTPUT
+              value: "output"
+            # Optional intermediate (repartition) topic used only by the
+            # rtm-native-shuffle stateful mode. Stage 1 (matcher) writes here
+            # keyed by matchKey; stage 2 (counter) reads from here. Ignored
+            # by other modes. Must exist with the same partition count as
+            # KAFKA_TOPIC_INPUT (one long-running stateful task per partition
+            # under RTM).
+            - name: KAFKA_TOPIC_SHUFFLE
+              value: "input-shuffle"
             - name: MATCHER_ZIPF_TOTAL_SELECTIVITY
-              value: "0.2"
+              value: "0.5"
+            - name: MATCHER_ZIPF_NUM_RULES
+              value: "20000"
             - name: MATCHER_ZIPF_S
               value: "0.0"
             - name: CONSUMER_INIT_COUNT_RANDOM
               value: "true"
             # - name: SPARK_MAX_OFFSETS_PER_TRIGGER
             #   value: "10000000"
+            - name: CONSUMER_OUTPUT_RATE
+              value: "1"
             - name: SPARK_EXECUTOR_MEMORY
-              value: "3G"
+              value: "1024m"
+            - name: SPARK_EXECUTOR_MEMORY_OVERHEAD
+              value: "512"
+            - name: SPARK_OFFHEAP_SIZE
+              value: "256m"
+            # Slot-shape contract for Spark standalone:
+            #   spark.executor.cores = vCPU per worker pod (c7i.large = 2)
+            #   spark.cores.max      = total slots = workers × executor.cores
+            #   spark.locality.wait  = 0 ⇒ RTM long-running tasks spread evenly
+            #                          across executors (no data-local waiting).
+            - name: SPARK_EXECUTOR_CORES
+              value: "2"
+            - name: SPARK_TASK_CPUS
+              value: "2"
+            - name: SPARK_CORES_MAX
+              value: "8"   # 4w default; Theodolite EnvVarPatcher overrides per-cluster
+            - name: SPARK_LOCALITY_WAIT
+              value: "0"
+            # RTM straggler fix: force the driver to wait for ALL executors to register
+            # before starting the streaming query. Without this, Spark standalone
+            # (minRegisteredResourcesRatio default 0.0) can start the query before every
+            # executor is up. The last executor to appear then starts its source task
+            # late, reads from the offset resolved at query start, and inherits a
+            # fixed startup backlog (~startup_delay x per-partition rate). RTM's 1:1
+            # partition-to-slot pinning has no rebalancing, so that single partition
+            # drains only via its thin surplus throughput -> "always one worker" lags for
+            # the whole run and inflates p99. Ratio 1.0 makes all source tasks start from
+            # the same offset simultaneously; the waiting-time is a fail-safe so the
+            # driver never hangs if an executor genuinely never registers. With the
+            # wait-for-master initContainer on the workers (see spark-worker-deployment),
+            # all executors normally register within a few seconds, so the query starts
+            # almost immediately and this cap is never actually reached.
+            #
+            # IMPORTANT: this cap MUST stay ABOVE the worst-case executor registration
+            # time (~120s observed when the race fires). If it is set too low (e.g. 45s)
+            # the driver gives up waiting and starts the query with N-1 executors; the
+            # missing executor then joins late and its partition inherits a fixed backlog
+            # -> the exact single-worker straggler we are trying to eliminate. A uniform
+            # (all-executors) late start is always preferable to a partial start.
+            - name: SPARK_MIN_REGISTERED_RESOURCES_RATIO
+              value: "1.0"
+            - name: SPARK_MAX_REGISTERED_RESOURCES_WAITING_TIME
+              value: "120s"
+            # RTM slot-shape rule (Databricks compute-tuning guidance):
+            #   target ~50% per-worker utilization → set shuffle partitions so that
+            #   (input_tasks + stateful_tasks) ≈ 2 × total_slots.
+            # Stateful tasks are long-running (one per shuffle partition, pinned for
+            # the lifetime of the query), so #partitions MUST be ≤ slot_count or the
+            # extra tasks stay PENDING forever and the query stalls.
+            #
+            #   slots = workers × spark.executor.cores  (4w × 2 = 8 for the 4w default)
+            #
+            # Default below is for the 4w cluster (one stateful task per worker).
+            # Theodolite's EnvVarPatcher overrides this per cluster from
+            # shared-config.yaml → clusters.<name>.spark_sql_shuffle_partitions_rtm
+            # (4w=4, 16w=16).
             - name: SPARK_SQL_SHUFFLE_PARTITIONS
+              value: "4"
+            # NOTE on Kafka source partitions: OSS Apache Spark's Kafka source does
+            # NOT support a `maxPartitions` option (that is Databricks-only). In RTM
+            # every input topic partition becomes one long-running source task pinned
+            # to a slot, so the input topic MUST be created with `partitions ≤
+            # (slots − stateful_tasks)` or the extra partitions stay unread. For 4w
+            # (slots=8) with stateful=4 we use input topic partitions=4.
+            - name: CONSUMER_STATE_SIZE_BYTES
+              value: "32"
+            - name: CONSUMER_INIT_COUNT_SEED
+              value: "8902763414119392010"
+            - name: SPARK_TRIGGER_REALTIME
+              value: "200 milliseconds"
+            - name: SPARK_MIN_BATCH_DURATION
+              value: "200ms"
+            - name: SPARK_TRIGGER_MODE
+              value: "realtime"
+            # Trigger interval for micro-batch stages (spark-mb-tws and
+            # rtm-filter-mb-aggregate stage 2), independent of SPARK_TRIGGER_REALTIME.
+            # Defaults to SPARK_TRIGGER_REALTIME when not set; Theodolite patches
+            # this from spark_trigger_mb_interval in shared-config/scenarios.yaml.
+            - name: SPARK_TRIGGER_MB_INTERVAL
+              value: "2000 milliseconds"
+            # Toggle for spark.sql.streaming.realTimeMode.enabled. Must be "true" for
+            # Trigger.RealTime (RTM scenarios) and "false" for ProcessingTime micro-batch
+            # scenarios — the engine refuses ProcessingTime when RTM is on.
+            - name: SPARK_REALTIME_MODE_ENABLED
+              value: "true"
+            # Stateful operator strategy (consumed by SparkStructuredStreamingShuffle):
+            #   "transform-with-state" (default) — uses Spark's keyed state store.
+            #       Micro-batch under ProcessingTime (spark-mb-tws); genuine stateful
+            #       RTM under Trigger.RealTime on Spark 4.3.0 (spark-rtm-tws). On
+            #       4.1.1 it was not RTM-allowlisted.
+            #   "rtm-native" — hand-rolled in-heap state inside mapPartitions. IS in
+            #       the RTM allowlist; the engine genuinely runs RTM. State is lost
+            #       on task restart (at-least-once + state loss on failure).
+            # Reference: see RtmAllowlist.java in shuffle-spark for the verbatim
+            # operator allowlist extracted from OSS Spark 4.3.0.
+            - name: SPARK_STATEFUL_MODE
+              value: "rtm-native"
+            # ── rtm-native application-level state snapshotting ──
+            # Consumed by RtmNativeStateSnapshotter on the executors (forwarded
+            # below via spark.executorEnv.*). Declared here so Theodolite's
+            # EnvVarPatcher has a var to patch per experiment.
+            #   MODE=none        — no state durability (speed-ceiling ablation).
+            #   MODE=local-disk  — async serialize + fsync + atomic rename, on a
+            #                      background thread, one file per partition.
+            # NOTE: despite the "local-disk" name, DIR defaults inside the
+            # /tmp/spark EFS PVC mount, so snapshots are network-attached and
+            # durable across node loss — the same store that holds Flink's
+            # checkpoints, which is what makes the cross-framework comparison
+            # storage-matched. INTERVAL_MS is set to the 2 s fairness anchor
+            # (= flink checkpoint interval = kstreams commit interval).
+            - name: SPARK_RTM_NATIVE_SNAPSHOT_MODE
+              value: "none"
+            - name: SPARK_RTM_NATIVE_SNAPSHOT_INTERVAL_MS
+              value: "2000"
+            - name: SPARK_RTM_NATIVE_SNAPSHOT_DIR
+              value: "/tmp/spark/rtm-state"
+            # ── RTM native embedded RocksDB state (SPARK_RTM_NATIVE_STATE_BACKEND=rocksdb) ──
+            # heap = existing HashMap + async snapshotter (default, unchanged behaviour)
+            # rocksdb = embedded RocksDB with changelog+SST snapshots to EFS
+            - name: SPARK_RTM_NATIVE_STATE_BACKEND
+              value: "heap"
+            # Node-local working dir (container overlay FS, same medium as spark.local.dir).
+            # NEVER put this under /tmp/spark — that is EFS and would be catastrophically slow.
+            - name: SPARK_RTM_NATIVE_ROCKSDB_LOCAL_DIR
+              value: "/tmp/rocksdb-rtm"
+            # Durable changelog+snapshot dir on EFS (wiped by wipe-checkpoint init container).
+            - name: SPARK_RTM_NATIVE_ROCKSDB_DURABLE_DIR
+              value: "/tmp/spark/rtm-rocksdb"
+            # Total RocksDB native budget per executor JVM: one bounded pool (block
+            # cache + memtables) shared by every partition on the executor, the
+            # counterpart of Flink's taskmanager.memory.managed.size. 1338 MiB is the
+            # value the Flink RocksDB arm runs with on an identically sized 4608Mi pod
+            # (40% of 4000m process memory), so both arms give their state backend the
+            # same memory and the comparison measures the engine, not the budget.
+            # Because the pool is shared, this is the executor total and does NOT
+            # scale with the number of partitions that land on one executor.
+            - name: SPARK_RTM_NATIVE_ROCKSDB_SHARED_MEMORY_MB
+              value: "1338"
+            # Share of the pool charged to memtables; matches Flink's
+            # state.backend.rocksdb.memory.write-buffer-ratio default.
+            - name: SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_RATIO
+              value: "0.5"
+            - name: SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_MB
+              value: "64"
+            # Per-epoch changelog of every state change (Spark's changelog
+            # checkpointing). Set "false" only to measure what the changelog costs:
+            # durability then falls back to the periodic SST snapshot alone, so
+            # state is only as fresh as SPARK_MIN_DELTAS_FOR_SNAPSHOT x epoch.
+            # Pair an off run with SPARK_MIN_DELTAS_FOR_SNAPSHOT=1, otherwise state
+            # is made durable every 20 s against Flink's 2 s and the arm is being
+            # flattered rather than compared.
+            - name: SPARK_RTM_NATIVE_ROCKSDB_CHANGELOG_ENABLED
+              value: "false"
+            # Changelog checkpointing for Spark's OWN RocksDB state store, i.e. the
+            # arms that use transformWithState (spark-mb-tws and stage 2 of
+            # spark-rtm-filter-mb-aggregate). Separate code path from the knob above,
+            # which only affects the hand-rolled RTM store — but they must agree, or a
+            # cross-arm comparison attributes a durability-mechanism difference to the
+            # pipeline design. "false" is Spark's own default
+            # (RocksDB.scala: SQLConfEntry("changelogCheckpointing.enabled","false")).
+            # This was previously hardcoded true, so the engine-managed arms ran a
+            # non-default mechanism.
+            - name: SPARK_ROCKSDB_CHANGELOG_CHECKPOINTING
+              value: "false"
+            # State-store checkpoint format version. Empty = not passed, so Spark
+            # decides: 1 for micro-batch, 2 for Real-Time Mode queries (a 4.3.0 soft
+            # default). The transform-with-state arms (spark-mb-tws, spark-rtm-tws)
+            # pin "2" so both use the same format and only the trigger differs.
+            - name: SPARK_STATE_STORE_CHECKPOINT_FORMAT_VERSION
+              value: ""
+            # Kafka RTM preferred-location patch. "true":
+            # RTM input partitions get the micro-batch executor-hash placement, so the
+            # state of the hand-built designs (a)-(c) stays on one executor. "false":
+            # upstream behaviour (no placement hint); used by native spark-rtm-tws.
+            - name: SPARK_KAFKA_RTM_PREFERRED_LOCATIONS
+              value: "true"
+            # Async progress tracking is a per-query writeStream option, not a SQL
+            # conf, so no spark-submit --conf controls it. On 4.1.1 Trigger.RealTime
+            # rejected it. On 4.3.0 Spark enables it BY DEFAULT for stateless RTM
+            # queries (Spark sees designs (a)-(c) as stateless: mapPartitions);
+            # stateful RTM (spark-rtm-tws) and micro-batch stay synchronous.
+            #
+            # Snapshot cadence, as a COUNT OF EPOCHS: the effective interval is this
+            # value x the trigger interval, so it moves whenever the trigger moves.
+            # Higher = less I/O on PVC, slower restore.
+            #
+            # Reaches two consumers with different rules:
+            #   RTM native store  - always honours it (via spark.executorEnv below).
+            #   Engine-managed store (spark-mb-tws, stage 2 of rtm-filter-mb-aggregate)
+            #     - honours it ONLY when changelog checkpointing is ON.
+            #       RocksDB.shouldCreateSnapshot() returns plain `true` otherwise, so
+            #       with the changelog off those arms snapshot on every commit and this
+            #       value is ignored. The two stores therefore agree only while this is
+            #       1; any other value with the changelog off makes them diverge
+            #       silently. See spark_min_deltas_for_snapshot in shared-config.yaml.
+            - name: SPARK_MIN_DELTAS_FOR_SNAPSHOT
+              value: "10"
+            - name: SPARK_MIN_BATCHES_TO_RETAIN
               value: "100"
+            # ── State store provider (overridden per-execution by Theodolite) ──
+            # "heap"   → HDFSBackedStateStoreProvider (in-heap HashMap, full snapshots)
+            # "rocksdb"→ RocksDBStateStoreProvider (RocksDB, changelog checkpoints)
+            # Default matches shared-config state_backend default.
+            - name: SPARK_STATE_STORE_PROVIDER
+              value: "org.apache.spark.sql.execution.streaming.state.HDFSBackedStateStoreProvider"
+            # ── RocksDB state store tuning (https://docs.databricks.com/aws/en/structured-streaming/rocksdb-state-store) ──
+            # These are ignored by Spark when using HDFSBackedStateStoreProvider.
+            # Don't walk the whole state to count rows on every commit — saves a lot at
+            # high key cardinality (we have 20k rules × many keys).
+            - name: SPARK_ROCKSDB_TRACK_TOTAL_ROWS
+              value: "false"
+            # Default block cache is only 8 MB → hot reads hit disk constantly.
+            - name: SPARK_ROCKSDB_BLOCK_CACHE_MB
+              value: "128"
+            # Larger memtable → fewer SST flushes → less write amplification on EFS.
+            - name: SPARK_ROCKSDB_WRITE_BUFFER_MB
+              value: "128"
+            # Allow more in-memory write buffers before writers stall.
+            - name: SPARK_ROCKSDB_MAX_WRITE_BUFFERS
+              value: "4"
+            # Fail fast on lock contention; default 60s would mask issues at RTM epoch rates.
+            - name: SPARK_ROCKSDB_LOCK_TIMEOUT_MS
+              value: "10000"
+            # maxOffsetsPerTrigger/minOffsetsPerTrigger removed — incompatible with realtime mode
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -49,7 +332,37 @@ spec:
           command:
             - bash
             - -c
-            - >
+            - |
+              set -euo pipefail
+              # ── RTM pre-flight env sanity check ─────────────────────────────
+              # Refuse to launch with a mode/flag combo that would silently run
+              # in micro-batch instead of Real-Time Mode. Catches the case where
+              # someone toggles only one of the two knobs.
+              if [[ "${SPARK_TRIGGER_MODE,,}" == "realtime" && "${SPARK_REALTIME_MODE_ENABLED,,}" != "true" ]]; then
+                echo "RTM_PRECHECK_FAIL: SPARK_TRIGGER_MODE=realtime but SPARK_REALTIME_MODE_ENABLED=$SPARK_REALTIME_MODE_ENABLED. Refusing to launch." >&2
+                exit 64
+              fi
+              if [[ "${SPARK_TRIGGER_MODE,,}" != "realtime" && "${SPARK_REALTIME_MODE_ENABLED,,}" == "true" ]]; then
+                echo "RTM_PRECHECK_FAIL: SPARK_REALTIME_MODE_ENABLED=true but SPARK_TRIGGER_MODE=$SPARK_TRIGGER_MODE (not realtime). Refusing to launch." >&2
+                exit 64
+              fi
+              echo "RTM_PRECHECK_OK mode=$SPARK_TRIGGER_MODE realtime.enabled=$SPARK_REALTIME_MODE_ENABLED minBatchDuration=$SPARK_MIN_BATCH_DURATION"
+              # ────────────────────────────────────────────────────────────────
+              # Avoid startup race: wait until master listens on 7077.
+              until (echo > /dev/tcp/spark-master/7077) >/dev/null 2>&1; do
+                sleep 1
+              done
+              # JVM flags (driver/executor extraJavaOptions below): Java 21 defaults
+              # (G1) as on every SUT JVM, plus diagnostics (heap dump, GC log) and
+              # module opens. The Spark-only G1 tuning
+              # (AlwaysPreTouch, IHOP 30, 8m regions, string dedup) was removed.
+              # Diagnostics survive the pod: driver output,
+              # GC logs and heap dumps go to the EFS volume under /tmp/spark/logs,
+              # which the init container does not wipe. Logging only; no effect on
+              # the job's configuration.
+              LOGDIR=/tmp/spark/logs
+              mkdir -p "$LOGDIR"
+              exec > >(tee -a "$LOGDIR/driver-$(date -u +%Y%m%dT%H%M%S)-$(hostname).log") 2>&1
               /opt/spark/bin/spark-submit \
                 --master spark://spark-master:7077 \
                 --deploy-mode client \
@@ -57,22 +370,106 @@ spec:
                 --conf spark.driver.host=$POD_IP \
                 --conf spark.driver.bindAddress=$POD_IP \
                 --conf spark.executor.memory=$SPARK_EXECUTOR_MEMORY \
+                --conf spark.executor.cores=$SPARK_EXECUTOR_CORES \
+                --conf spark.task.cpus=$SPARK_TASK_CPUS \
+                --conf spark.cores.max=$SPARK_CORES_MAX \
+                --conf spark.scheduler.minRegisteredResourcesRatio=${SPARK_MIN_REGISTERED_RESOURCES_RATIO:-1.0} \
+                ${SPARK_SHUFFLE_STREAMING_BUFFER_WAIT_MS:+--conf spark.shuffle.streaming.networkBufferMaxWaitTimeMs=$SPARK_SHUFFLE_STREAMING_BUFFER_WAIT_MS} \
+                --conf spark.scheduler.maxRegisteredResourcesWaitingTime=${SPARK_MAX_REGISTERED_RESOURCES_WAITING_TIME:-120s} \
                 --conf spark.sql.shuffle.partitions=$SPARK_SQL_SHUFFLE_PARTITIONS \
-                /shuffle-spark-1.0-SNAPSHOT.jar
+                --conf spark.memory.offHeap.enabled=true \
+                --conf spark.memory.offHeap.size=$SPARK_OFFHEAP_SIZE \
+                --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+                --conf spark.kryo.unsafe=true \
+                --conf spark.locality.wait=$SPARK_LOCALITY_WAIT \
+                --conf spark.locality.wait.process=$SPARK_LOCALITY_WAIT \
+                --conf spark.locality.wait.node=$SPARK_LOCALITY_WAIT \
+                --conf spark.locality.wait.rack=$SPARK_LOCALITY_WAIT \
+                --conf spark.sql.streaming.realTimeMode.enabled=$SPARK_REALTIME_MODE_ENABLED \
+                --conf spark.sql.streaming.realTimeMode.allowlistCheck=false \
+                --conf spark.sql.streaming.realTimeMode.minBatchDuration=$SPARK_MIN_BATCH_DURATION \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_SNAPSHOT_MODE=${SPARK_RTM_NATIVE_SNAPSHOT_MODE:-none} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_SNAPSHOT_INTERVAL_MS=${SPARK_RTM_NATIVE_SNAPSHOT_INTERVAL_MS:-10000} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_SNAPSHOT_DIR=${SPARK_RTM_NATIVE_SNAPSHOT_DIR:-/tmp/spark/rtm-state} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_STATE_BACKEND=${SPARK_RTM_NATIVE_STATE_BACKEND:-heap} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_LOCAL_DIR=${SPARK_RTM_NATIVE_ROCKSDB_LOCAL_DIR:-/tmp/rocksdb-rtm} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_DURABLE_DIR=${SPARK_RTM_NATIVE_ROCKSDB_DURABLE_DIR:-/tmp/spark/rtm-rocksdb} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_SHARED_MEMORY_MB=${SPARK_RTM_NATIVE_ROCKSDB_SHARED_MEMORY_MB:-1338} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_RATIO=${SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_RATIO:-0.5} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_MB=${SPARK_RTM_NATIVE_ROCKSDB_WRITE_BUFFER_MB:-64} \
+                --conf spark.executorEnv.SPARK_RTM_NATIVE_ROCKSDB_CHANGELOG_ENABLED=${SPARK_RTM_NATIVE_ROCKSDB_CHANGELOG_ENABLED:-true} \
+                --conf spark.executorEnv.SPARK_MIN_DELTAS_FOR_SNAPSHOT=${SPARK_MIN_DELTAS_FOR_SNAPSHOT:-10} \
+                --conf spark.executorEnv.SPARK_MIN_BATCHES_TO_RETAIN=${SPARK_MIN_BATCHES_TO_RETAIN:-100} \
+                --conf spark.sql.streaming.stateStore.providerClass=$SPARK_STATE_STORE_PROVIDER \
+                --conf spark.shufflebench.kafkaRtmPreferredLocations.enabled=${SPARK_KAFKA_RTM_PREFERRED_LOCATIONS:-true} \
+                ${SPARK_STATE_STORE_CHECKPOINT_FORMAT_VERSION:+--conf spark.sql.streaming.stateStore.checkpointFormatVersion=$SPARK_STATE_STORE_CHECKPOINT_FORMAT_VERSION} \
+                --conf spark.sql.streaming.stateStore.stateSchemaCheck=false \
+                --conf spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled=${SPARK_ROCKSDB_CHANGELOG_CHECKPOINTING:-false} \
+                --conf spark.sql.streaming.stateStore.rocksdb.formatVersion=5 \
+                --conf spark.sql.streaming.stateStore.rocksdb.compactOnCommit=false \
+                --conf spark.sql.streaming.stateStore.rocksdb.trackTotalNumberOfRows=$SPARK_ROCKSDB_TRACK_TOTAL_ROWS \
+                --conf spark.sql.streaming.stateStore.rocksdb.blockCacheSizeMB=$SPARK_ROCKSDB_BLOCK_CACHE_MB \
+                --conf spark.sql.streaming.stateStore.rocksdb.writeBufferSizeMB=$SPARK_ROCKSDB_WRITE_BUFFER_MB \
+                --conf spark.sql.streaming.stateStore.rocksdb.maxWriteBufferNumber=$SPARK_ROCKSDB_MAX_WRITE_BUFFERS \
+                --conf spark.sql.streaming.stateStore.rocksdb.lockAcquireTimeoutMs=$SPARK_ROCKSDB_LOCK_TIMEOUT_MS \
+                --conf spark.sql.streaming.stateStore.rocksdb.resetStatsOnLoad=false \
+                --conf spark.executor.memoryOverhead=$SPARK_EXECUTOR_MEMORY_OVERHEAD \
+                --conf spark.sql.streaming.stateStore.minDeltasForSnapshot=${SPARK_MIN_DELTAS_FOR_SNAPSHOT:-10} \
+                --conf spark.sql.streaming.minBatchesToRetain=${SPARK_MIN_BATCHES_TO_RETAIN:-100} \
+                --conf spark.sql.adaptive.enabled=false \
+                --conf spark.sql.streaming.statefulOperator.useStrictDistribution=true \
+                --conf spark.eventLog.enabled=false \
+                --conf spark.sql.streaming.metricsEnabled=true \
+                --conf spark.sql.streaming.noDataMicroBatches.enabled=false \
+                --conf spark.ui.prometheus.enabled=true \
+                --conf "spark.driver.extraJavaOptions=\
+                -XX:+HeapDumpOnOutOfMemoryError \
+                -XX:HeapDumpPath=/tmp/spark/logs/ \
+                -Xlog:gc*:file=/tmp/spark/logs/gc-driver-%t.log:tags,level,time,uptime:filecount=5,filesize=50m \
+                --add-opens=java.base/java.nio=ALL-UNNAMED \
+                --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
+                --add-opens=java.base/java.lang=ALL-UNNAMED \
+                --add-opens=java.base/java.util=ALL-UNNAMED \
+                --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
+                --add-opens=java.base/java.io=ALL-UNNAMED" \
+                --conf "spark.executor.extraJavaOptions=\
+                -XX:+HeapDumpOnOutOfMemoryError \
+                -XX:HeapDumpPath=/tmp/spark/logs/ \
+                -Xlog:gc*:file=/tmp/spark/logs/gc-{{APP_ID}}-exec{{EXECUTOR_ID}}.log:tags,level,time,uptime:filecount=5,filesize=50m \
+                --add-opens=java.base/java.nio=ALL-UNNAMED \
+                --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
+                --add-opens=java.base/java.lang=ALL-UNNAMED \
+                --add-opens=java.base/java.util=ALL-UNNAMED \
+                --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
+                --add-opens=java.base/java.io=ALL-UNNAMED"\
+                 /shuffle-spark-1.0-SNAPSHOT-all.jar
           ports:
             - containerPort: 4040
+              name: driver-ui
           resources:
             limits:
-              memory: 1Gi
-              cpu: 300m
+              memory: 3Gi
+              cpu: 1000m
           volumeMounts:
             - name: shared-data
               mountPath: /tmp/spark/ # to store the checkpoints
+
+        # Stage 1 (matcher): reads `input` on the MAIN cluster, checkpoint at
+        # /tmp/spark/checkpoint. Publishes its position as consumer group
+        # shufflebench-spark so kafka_consumergroup_lag exists for the lagTrend SLO.
         - name: offset-committer
-          image: ghcr.io/dynatrace-research/shufflebench/shuffle-spark-offset-committer:latest
+          image: your.registry.example/shufflebench/shuffle-spark-offset-committer:latest
+          imagePullPolicy: Always
           env:
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: "theodolite-kafka-kafka-bootstrap:9092"
+            - name: SPARK_CHECKPOINT_OFFSETS_PATH
+              value: "checkpoint/offsets"
+            # Commit every 1s so the rate([5s]) PromQL window always contains
+            # multiple data points. Default is 5000ms which equals the rate window
+            # → aliasing → nearly all-zero input_throughput metric.
+            - name: COMMIT_INTERVAL_MS
+              value: "1000"
           resources:
             limits:
               memory: "256Mi"
@@ -80,6 +477,67 @@ spec:
           volumeMounts:
             - name: shared-data
               mountPath: /tmp/spark # to access the offsets
+
+        # Stage 2 (counter): reads `input-shuffle` (main cluster),
+        # checkpoint at /tmp/spark/checkpoint-counter. Without this the lagTrend SLO
+        # sees only stage 1, so an execution could pass while an unbounded backlog
+        # accumulated in input-shuffle — the work is admitted but never completes.
+        # Kafka Streams is already held to the stricter standard, because its
+        # repartition topic is consumed under the same consumer group and is scraped
+        #; this closes the same gap for Spark.
+        # A second instance rather than a second path: the committer reads one
+        # checkpoint. Both commit under the same group, to disjoint partitions.
+        - name: offset-committer-counter
+          image: your.registry.example/shufflebench/shuffle-spark-offset-committer:latest
+          imagePullPolicy: Always
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: "theodolite-kafka-kafka-bootstrap:9092"
+            - name: SPARK_CHECKPOINT_OFFSETS_PATH
+              value: "checkpoint-counter/offsets"
+            # Same group name as stage 1 on purpose, as Kafka Streams commits its
+            # input and repartition topics under one group. The committers use
+            # alterConsumerGroupOffsets for their own topic's partitions only, so they
+            # do not overwrite each other; each SLO selects on `topic`. Keep the topic
+            # filters in the SLO queries: an unfiltered sum would add the two lags.
+            - name: KAFKA_CONSUMER_GROUP_ID
+              value: "shufflebench-spark"
+            - name: COMMIT_INTERVAL_MS
+              value: "1000"
+          resources:
+            limits:
+              memory: "256Mi"
+              cpu: "100m"
+          volumeMounts:
+            - name: shared-data
+              mountPath: /tmp/spark # to access the offsets
+
+        # Same role for rtm-filter-mb-aggregate, whose stage 2 checkpoints to
+        # checkpoint-aggregator rather than checkpoint-counter. Only one stateful mode
+        # runs per execution, so at most one of these two finds a checkpoint; the idle
+        # one logs at debug and does nothing.
+        - name: offset-committer-aggregator
+          image: your.registry.example/shufflebench/shuffle-spark-offset-committer:latest
+          imagePullPolicy: Always
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: "theodolite-kafka-kafka-bootstrap:9092"
+            - name: SPARK_CHECKPOINT_OFFSETS_PATH
+              value: "checkpoint-aggregator/offsets"
+            - name: KAFKA_CONSUMER_GROUP_ID
+              value: "shufflebench-spark"
+            - name: COMMIT_INTERVAL_MS
+              value: "1000"
+          resources:
+            limits:
+              memory: "256Mi"
+              cpu: "100m"
+          volumeMounts:
+            - name: shared-data
+              mountPath: /tmp/spark # to access the offsets
+      nodeSelector:
+        type: infra
       volumes:
         - name: shared-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: spark-checkpoint-pvc

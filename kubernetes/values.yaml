@@ -1,21 +1,91 @@
 kafkaClient:
   enabled: true
-
+  nodeSelector:
+    type: manager
 kcat:
   enabled: true
+  nodeSelector:
+    type: manager
+
+strimzi-kafka-operator:
+  createGlobalResources: true  # Required for rack-awareness
+  extraEnvs:
+    - name: STRIMZI_KUBERNETES_VERSION
+      value: "major=1,minor=33"
 
 strimzi:
   kafka:
+    # 2 brokers is the baseline for the 4w experiments at 1M rec/s. With the
+    # gp3 StorageClass at 1000 MiB/s per volume this gives ~2000 MiB/s of write
+    # bandwidth vs the ~1150 MiB/s that 1M rec/s x 1024 B needs across
+    # input + input-shuffle + output. Scale up for higher offered loads.
+    #
+    # NOTE: the bandwidth figure above is necessary but NOT sufficient — disks
+    # must also hold `log.retention.ms` worth of bytes. At 1M rec/s x 1024 B
+    # (4 loadgen replicas x 250k, since MessagesPerSecond patches
+    # NUM_RECORDS_PER_SOURCE_SECOND per pod) `input` ingests ~0.95 GiB/s, so a
+    # 1 h window retains ~3400 GiB. Sizing on bandwidth alone against 1000 Gi
+    # volumes oversubscribed capacity ~2x and filled a broker mid-run; once a
+    # broker hits ENOSPC it crash-loops in log recovery and can no longer
+    # process the topic deletions that would free the space. See `storage` below.
     replicas: 3
     config:
       "auto.create.topics.enable": false
-      "log.retention.ms": "7200000" # 2h
+      "log.retention.ms": "3600000" #1h
+      # Default is 5 min. At ~0.6 GiB/s on the hot broker that lets ~190 GiB
+      # pile up between reclamation passes, which is enough to matter at these
+      # rates. Check every 30 s so deletes keep pace with ingest.
+      "log.retention.check.interval.ms": "30000"
       "transaction.max.timeout.ms": "7200000" # 2h
-    jvmOptions: # Will become default with Theodolite v0.10
-      "-Xmx": null
-      "-Xms": null
+    # Pinned heap (ported from the filter branch). Kafka's ~1G default causes
+    # continuous GC at these ingest rates, which shows up as high broker CPU
+    # at low throughput and exaggerates leader-skew CPU imbalance.
+    jvmOptions:
+      "-Xms": "4096M"
+      "-Xmx": "4096M"
+    storage:
+      type: persistent-claim
+      # Sized for capacity, not bandwidth (see the NOTE above). Worst case in
+      # the worker_counts sweep is 5w: partitions = worker count with RF=1, so
+      # 5 partitions over 2 brokers split 3/2 and the hot broker takes 60% of
+      # the retained bytes -- the highest skew of any count in [4..16], since
+      # ceil(P/2)/P falls back toward 50% as P grows.
+      #   1 h steady state, hot broker: 0.60 x ~3400 GiB = ~2060 GiB
+      #   2500 Gi provisions ~2458 GiB usable  =>  ~84% at worst case
+      # In normal operation Theodolite drops the topics between the 1800 s
+      # repetitions, so a rep only accumulates ~1030 GiB (~42%); the 84% figure
+      # is the pathological case where inter-repetition reclamation stalls and
+      # only log.retention.ms bounds growth. Bump to 3000Gi if that margin
+      # feels thin. Do NOT add log.retention.bytes as a backstop: per-partition
+      # rate varies 4x across the sweep, so any single value that caps 16w
+      # safely would fire mid-repetition at 4w and delete unread records.
+      size: 2500Gi
+      class: kafka
+      deleteClaim: true
+  kafkaExporter:
+    # Scoped rather than ".*" so the internal offsets topic cannot stall
+    # /metrics responses and blank the Grafana throughput panels.
+    # input-shuffle (Arm C's intermediate topic) lives on these brokers,
+    # so it is included: its lag is the lagTrend_shuffle SLO.
+    #
+    # Kafka Streams' INTERNAL topics are included on purpose. Its stateful
+    # topology builds `consumerAggregation` via Stores.keyValueStoreBuilder
+    # WITHOUT .withLoggingDisabled(), so every state update ships the full
+    # State value to shufflebench-kstreams-consumerAggregation-changelog. At
+    # large state sizes that changelog is the dominant broker load and it is
+    # the reason Kafka Streams needs far more workers than Spark, whose state
+    # durability goes to the EFS checkpoint instead of through Kafka. Excluding
+    # it here made the single biggest term in the cross-framework comparison
+    # invisible in Grafana. The repartition topic matches the same prefix.
+    #
+    # NOTE (2026-09-15): the deployed cluster had drifted to
+    # KAFKA_EXPORTER_TOPIC_REGEX=.* (i.e. all topics), so the live exporter was
+    # already collecting these. This value is what a fresh `helm install` would
+    # have applied, and it would have NARROWED collection back. Widened so the
+    # repo matches the behaviour we actually want.
+    topicRegex: "^(input|output|input-shuffle|shufflebench-kstreams-.*)$"
+    groupRegex: ".*"
   zookeeper:
-    replicas: 3
     zooEntrance:
       enabled: false
       zookeeperClient:
@@ -26,18 +96,29 @@ strimzi:
 kube-prometheus-stack:
   prometheus:
     prometheusSpec:
-      scrapeInterval: 5s
+      scrapeInterval: 1s #was 1
   kube-state-metrics:
     metricLabelsAllowlist:
       - nodes=[type]
-
-prometheus: 
-  scrapeInterval: 5s
-
 operator:
+  imageTag: "v0.9.0"
+  # SLO checker images: pin to v0.10.0 (NOT latest). v0.10.0 is the only version
+  # that both supports `queryAggregation: trend` in the generic checker AND still
+  # reads the `warmup` metadata field that the v0.9.0 operator sends. `latest`
+  # renamed that field to `warmupSeconds`, which makes every SLO fail with
+  # KeyError -> all SLO tests fail regardless of load. v0.9.0 checker lacks
+  # `trend` entirely. See README section 3.
+  sloChecker:
+    generic:
+      imageTag: "v0.10.0"
+      imagePullPolicy: "IfNotPresent"
+    lagTrend:
+      imageTag: "v0.10.0"
+      imagePullPolicy: "IfNotPresent"
   resultsVolume:
     persistent:
       enabled: false
+      storageClassName: kafka
   # We do not use the streaming benchmarks from Theodolite
   theodoliteBenchmarks:
     resourceConfigMaps:

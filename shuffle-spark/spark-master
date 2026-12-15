@@ -2,6 +2,42 @@
 
 . /common.sh
 
-echo "$(hostname -i) spark-master" >> /etc/hosts
+MASTER_HOST="${SPARK_MASTER_HOST:-0.0.0.0}"
+MASTER_PORT="${SPARK_MASTER_PORT:-7077}"
+WEBUI_PORT="${SPARK_MASTER_WEBUI_PORT:-8080}"
 
-/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --ip spark-master --port 7077 --webui-port 8080
+echo "Image build id: ${IMAGE_BUILD_ID:-unknown}"
+
+# Only add /etc/hosts entry when a non-wildcard host is provided
+if [ "${MASTER_HOST}" != "0.0.0.0" ]; then
+  echo "$(hostname -i) ${MASTER_HOST}" >> /etc/hosts
+fi
+
+echo "Hadoop version:"
+/opt/hadoop/bin/hadoop version | head -n 1
+
+echo "Spark version:"
+/opt/spark/bin/spark-submit --version | head -n 1
+
+/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master \
+  --host "${MASTER_HOST}" \
+  --port "${MASTER_PORT}" \
+  --webui-port "${WEBUI_PORT}"
+
+# Explanation:
+# - The "Hadoop 3.4.2 ..." block comes from: /opt/hadoop/bin/hadoop version
+# - With `docker run --rm`, the container is removed when the process exits
+# - If the process ends quickly, `docker logs -f spark-master` will fail because the container no longer exists
+
+# Terminal commands:
+# docker build -t your.registry.example/spark-eks:spark-4.1.1-java21 .
+# docker run --rm --name spark-master -p 7077:7077 -p 8080:8080 your.registry.example/spark-eks:spark-4.1.1-java21
+# docker logs -f spark-master
+
+# Local run:
+# docker run --rm --name spark-master -p 7077:7077 -p 8080:8080 your.registry.example/spark-eks:spark-4.1.1-java21
+
+# Worker run (connect to master):
+# docker run --rm --name spark-worker -p 8081:8081 your.registry.example/spark-eks:spark-4.1.1-java21 /spark-worker spark://host.docker.internal:7077
+
+# Note: Set USE_MICROPROFILE_CONFIG=true only if a ConfigProviderResolver is on the classpath; default uses env vars.

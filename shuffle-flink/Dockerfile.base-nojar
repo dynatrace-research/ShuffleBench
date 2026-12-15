@@ -1,0 +1,15 @@
+# Base image for the jib build, without the stale job jar.
+#
+# The original base image (shuffle-flink:flink2.0.0-java21, built by ./Dockerfile on
+# 2026-03-25) also COPYs a shadow jar of the job into /opt/flink/usrlib. Jib then adds
+# the current job under /opt/flink/usrlib/artifacts/, so usrlib holds TWO FlinkShuffle
+# classes. Flink loads usrlib in directory order, which is not defined: images up to
+# g6fc124fa happened to load the jib jar, g76f54b74 loaded the March 2026 shadow jar
+# (no lz4, linger.ms 0, 16 KiB batches on the sink).
+#
+# This image is the old base minus that jar, so the JVM and Flink binaries are
+# byte-identical to every earlier run.
+FROM your.registry.example/shufflebench/shuffle-flink:flink2.0.0-java21
+USER root
+RUN rm /opt/flink/usrlib/shuffle-flink-1.0-SNAPSHOT-all.jar && ! find /opt/flink/usrlib -name '*.jar' | grep -q .
+USER flink

@@ -1,0 +1,21 @@
+# spark-checkpoint-pvc.yaml — Shared volume for Spark checkpoint data
+# ──────────────────────────────────────────────────────────────────────────
+# ReadWriteMany lets the Spark master (driver + offset-committer) and all
+# workers mount the same volume simultaneously.  EFS is elastic, so the
+# 10Gi request is a formality — you are not capped at 10 GiB.
+# ──────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spark-checkpoint-pvc
+  labels:
+    app: spark
+    purpose: checkpoints
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 10Gi
+

@@ -26,8 +26,6 @@ public class OffsetCommitter {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(OffsetCommitter.class);
 
-    private static final Path OFFSETS_PATHS = Paths.get("checkpoint", "offsets");
-
     private static final String OFFSET_FILENAME_REGEX = "\\d+";
 
     private final String kafkaBootstrapServers;
@@ -35,6 +33,17 @@ public class OffsetCommitter {
     private final String kafkaConsumerGroupId;
 
     private final Path checkpointBase;
+
+    /**
+     * Offsets directory relative to {@link #checkpointBase}. Configurable because a
+     * pipeline can run more than one streaming query, each with its own checkpoint and
+     * therefore its own source topic: rtm-native-shuffle's matcher reads {@code input}
+     * under {@code checkpoint/}, while its counter reads {@code input-shuffle} under
+     * {@code checkpoint-counter/}. One committer instance handles one query, so a
+     * two-query pipeline needs two instances pointed at different paths — and, when the
+     * topics live on different clusters, different bootstrap servers.
+     */
+    private final Path offsetsPath;
 
     private final long commitIntervalMs;
 
@@ -47,14 +56,50 @@ public class OffsetCommitter {
         this.kafkaBootstrapServers = config.getValue("kafka.bootstrap.servers", String.class);
         this.kafkaConsumerGroupId = config.getValue("kafka.consumer.group.id", String.class);
         this.checkpointBase = Paths.get(config.getValue("spark.checkpoint.base.path", String.class));
+        this.offsetsPath = Paths.get(config.getValue("spark.checkpoint.offsets.path", String.class));
         this.commitIntervalMs = config.getValue("commit.interval.ms", Long.class);
         this.executorService = Executors.newSingleThreadScheduledExecutor();
+    }
+
+    /**
+     * Creates the admin client, waiting while the bootstrap address does not resolve.
+     *
+     * <p>The counter/aggregator instances point at the intermediate Kafka cluster,
+     * which is only deployed for the two-stage arms. On every other arm the address
+     * never resolves; {@link AdminClient#create} then throws ("No resolvable bootstrap
+     * urls") and, before this loop, the container crash-looped for the whole run.
+     * Waiting instead keeps the idle instance quiet, and still picks the cluster up if
+     * it comes up after the pod.
+     */
+    private AdminClient createAdminClientWaiting(final Properties properties) throws InterruptedException {
+        long attempt = 0;
+        while (true) {
+            try {
+                return AdminClient.create(properties);
+            } catch (final org.apache.kafka.common.KafkaException e) {
+                // Log the first failure and then once every ~5 minutes.
+                if (attempt % 20 == 0) {
+                    LOGGER.warn("Kafka bootstrap '{}' not reachable ({}); idling and retrying every 15 s.",
+                            this.kafkaBootstrapServers,
+                            e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                }
+                attempt++;
+                TimeUnit.SECONDS.sleep(15);
+            }
+        }
     }
 
     public void startBlocking() {
         final Properties properties = new Properties();
         properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, this.kafkaBootstrapServers);
-        try (AdminClient adminClient = AdminClient.create(properties)) {
+        final AdminClient created;
+        try {
+            created = createAdminClientWaiting(properties);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        try (AdminClient adminClient = created) {
             executorService.scheduleAtFixedRate(
                     () -> commitOffsets(adminClient),
                     this.commitIntervalMs,
@@ -84,13 +129,20 @@ public class OffsetCommitter {
                     .all()
                     .get();
             LOGGER.debug("Offsets committed for {} topic partitions.", offsets.size());
-        } catch (NoOffsetFileException | IllegalOffsetFileException | InterruptedException | ExecutionException e) {
+        } catch (NoOffsetFileException e) {
+            // Expected, not a failure: an instance is pinned to one query's checkpoint
+            // (e.g. checkpoint-counter), and the pod runs every instance regardless of
+            // which stateful mode is active, so the ones whose query is not running
+            // find no directory. Logging this at error level once per commit interval
+            // would bury real failures.
+            LOGGER.debug("No offsets to commit yet at '{}': {}", this.offsetsPath, e.getMessage());
+        } catch (IllegalOffsetFileException | InterruptedException | ExecutionException e) {
             LOGGER.error("Could not commit offsets.", e);
         }
     }
 
     private Path getLatestOffsetsFile() {
-        final Path offsetDir = checkpointBase.resolve(OFFSETS_PATHS);
+        final Path offsetDir = checkpointBase.resolve(this.offsetsPath);
         if (!Files.exists(offsetDir)) {
             throw new NoOffsetFileException("Offset directory '" + offsetDir + "' does not exist");
         }

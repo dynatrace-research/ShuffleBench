@@ -10,4 +10,8 @@ spec:
         app: shuffle-latency-exporter
   endpoints:
     - port: metrics
-      interval: 10s
+      # 5 s is well below any rate window we use; with the previous 10 s
+      # interval, `rate(...[10s])` (which needs ≥ 2 samples in the window) was
+      # right at the boundary and intermittently returned empty, causing
+      # Theodolite to abort the whole execution with EvaluationFailedException.
+      interval: 5s

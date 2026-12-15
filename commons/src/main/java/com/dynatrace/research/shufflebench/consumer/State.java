@@ -1,9 +1,10 @@
 package com.dynatrace.research.shufflebench.consumer;
+import java.io.Serializable;
 
 /**
  *  Keeps the state of a stateful consumer.
  */
-public class State {
+public class State implements Serializable {
   private byte[] data;
 
   public State() {

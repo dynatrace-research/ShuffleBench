@@ -5,7 +5,20 @@ metadata:
   labels:
     strimzi.io/cluster: theodolite-kafka
 spec:
-  partitions: 100
+  # Robust ≥1M msg/s baseline for Flink. With many loadgen producers writing
+  # at 256KB batches, 32 partitions spreads load and gives Flink up to
+  # parallelism=32 without re-creating the topic. parallelism per cluster
+  # remains the only knob (FLINK_PARALLELISM in execution YAML).
+  partitions: 32
   replicas: 1
   config:
     message.timestamp.type: LogAppendTime
+    # Mirror the Spark retention to keep the broker disks from
+    # filling up (ENOSPC). At 1 M rec/s x 1024 B / 32 partitions
+    # ≈ 31 MB/s per partition; 10 min window ≈ 18.6 GB. 20 GiB gives a safe
+    # margin without wasting broker disk. The broker's global log.retention.ms
+    # is 1h (values.yaml); topic-level 10 min trims more aggressively so
+    # cleanup keeps pace with ingest during long failure-boundary repetitions.
+    retention.ms: "600000"
+    # Hard per-partition ceiling (backstop if time-based pruning lags):
+    retention.bytes: "21474836480"

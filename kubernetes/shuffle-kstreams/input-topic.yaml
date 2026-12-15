@@ -5,7 +5,13 @@ metadata:
   labels:
     strimzi.io/cluster: theodolite-kafka
 spec:
-  partitions: 100
+  # Robust ≥1M msg/s baseline for Kafka Streams. 32 partitions matches the
+  # max stream-thread parallelism we run (16 SUT pods × up to 2 stream threads
+  # = 32) and gives high producer batching headroom.
+  partitions: 32
   replicas: 1
   config:
     message.timestamp.type: LogAppendTime
+    # Mirror the Spark retention (same reasoning as shuffle-flink/input-topic.yaml).
+    retention.ms: "600000"
+    retention.bytes: "21474836480"

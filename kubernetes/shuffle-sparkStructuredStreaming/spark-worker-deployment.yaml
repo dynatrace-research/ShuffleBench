@@ -3,7 +3,7 @@ apiVersion: apps/v1
 metadata:
   name: spark-worker
 spec:
-  replicas: 9
+  replicas: 16
   selector:
     matchLabels:
       component: spark-worker
@@ -12,19 +12,77 @@ spec:
       labels:
         component: spark-worker
     spec:
+      # Kill old pods at once when Theodolite tears a repetition down, as for the
+      # Flink JobManager/TaskManagers. With the default 30 s
+      # grace period the old master kept running while the new one started; with
+      # no ready master, kube-proxy routes to terminating endpoints, so new workers
+      # registered with the OLD master, lost it, and rejoined the new one only
+      # minutes later (Real-Time Mode: driver restarts on too few task slots;
+      # micro-batch: runs on part of its workers).
+      terminationGracePeriodSeconds: 0
+      # Gate every worker on the master's RPC port before starting the Spark
+      # worker process. Theodolite recreates the spark-master and spark-worker
+      # deployments together each repetition; if a worker's process starts
+      # before the master is listening on 7077 it burns its fast initial
+      # registration retries and falls into Spark standalone's 30-90s
+      # "prolonged" retry backoff, registering ~2 min late. That late worker's
+      # executor then starts its source task late and inherits a fixed startup
+      # backlog RTM cannot rebalance -> the intermittent "always one worker"
+      # straggler. Waiting for 7077 here guarantees each worker's first
+      # registration attempt hits a ready master, so all executors register
+      # within seconds and the query starts uniformly.
+      initContainers:
+        - name: wait-for-master
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "waiting for spark-master:7077..."
+              until nc -w2 spark-master 7077 </dev/null >/dev/null 2>&1; do
+                sleep 1
+              done
+              echo "spark-master:7077 reachable"
       containers:
         - name: spark-worker
-          image: ghcr.io/dynatrace-research/shufflebench/shuffle-spark:latest
-          command: ["/spark-worker"]
+          # Image tags of the study: evaluation/latency-cost/README.md (Images).
+          image: your.registry.example/shufflebench/shuffle-spark:spark4.3.0-v8
+          # Kept even though the tag above is immutable: it costs a manifest HEAD
+          # per pod start, and it is the guard that stops workers serving a stale
+          # cached layer if a mutable tag is ever selected again here.
+          imagePullPolicy: Always
+          # Worker daemon output (executor exit codes and loss reasons) is copied to
+          # the EFS volume so it survives the pod. Logging only.
+          command:
+            - bash
+            - -c
+            - |
+              mkdir -p /tmp/spark/logs
+              exec > >(tee -a "/tmp/spark/logs/worker-$(date -u +%Y%m%dT%H%M%S)-$(hostname).log") 2>&1
+              exec /spark-worker
           volumeMounts:
             - name: shared-data
               mountPath: /tmp/spark/ # to store the checkpoints
           ports:
             - containerPort: 8081
           resources:
+            requests:
+              # 4608Mi so the worker's advertised memory (pod limit minus
+              # Spark's built-in 1024Mi reservation) comfortably exceeds
+              # spark_executor_memory=3g. At 2500Mi the worker only advertised
+              # 1476Mi, so the Master could never schedule an executor for a
+              # 3g request ("requires more resource than any of Workers could
+              # have") — zero executors, zero progress on any query. Matches
+              # the Flink taskmanager / KStreams pod memory below for
+              # cross-framework fairness (see the identical comment there).
+              memory: 4608Mi
+              cpu: 1500m
             limits:
-              memory: 4Gi
-              cpu: 1000m
+              memory: 4608Mi
+              cpu: 1500m
       volumes:
         - name: shared-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: spark-checkpoint-pvc
+      nodeSelector:
+        type: sut

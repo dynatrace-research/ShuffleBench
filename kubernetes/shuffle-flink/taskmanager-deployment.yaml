@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: flink-taskmanager
 spec:
-  replicas: 9
+  replicas: 4
   selector:
     matchLabels:
       app: flink
@@ -14,14 +14,32 @@ spec:
         app: flink
         component: taskmanager
     spec:
+      nodeSelector:
+        type: sut
       terminationGracePeriodSeconds: 0
       containers:
         - name: taskmanager
-          image: ghcr.io/dynatrace-research/shufflebench/shuffle-flink:latest
+          # Built with jib on the jar-free base flink2.0.0-java21-nojar. Image tags of the
+          # study: evaluation/latency-cost/README.md (Images).
+          image: your.registry.example/shufflebench/shuffle-flink:gb0929eb1
+          imagePullPolicy: Always
           resources:
+            requests:
+              # 4608Mi — matches Spark worker / KStreams pod memory for
+              # cross-framework fairness. Flink's own budget
+              # (taskmanager.memory.process.size in the ConfigMap) must be set
+              # to actually USE this allocation: it is independent of the pod's
+              # cgroup limit, so for a long time it sat at 2200m and left
+              # ~2.4 GiB of this request idle while Spark used ~3g+ of the same
+              # ceiling. It is now 4000m (~87% of the limit, leaving slack for
+              # allocations Flink does not account for). If you change this
+              # request, change process.size in BOTH ConfigMap arms
+              # (flink-configuration-configmap.yaml and -hashmap.yaml) to match.
+              memory: 4608Mi
+              cpu: 1500m
             limits:
-              memory: 4Gi
-              cpu: 1000m
+              memory: 4608Mi
+              cpu: 1500m
           args: ["taskmanager"]
           ports:
             - containerPort: 6122
@@ -38,6 +56,9 @@ spec:
           volumeMounts:
             - name: flink-config-volume
               mountPath: /opt/flink/conf/
+            # For fault-tolerance experiments (requires EFS + flink-checkpoint-pvc):
+            - name: flink-checkpoints
+              mountPath: /mnt/flink
           securityContext:
             runAsUser: 9999  # refers to user _flink_ from official flink image, change if necessary
       volumes:
@@ -45,7 +66,10 @@ spec:
           configMap:
             name: flink-config
             items:
-              - key: flink-conf.yaml
-                path: flink-conf.yaml
+              - key: config.yaml
+                path: config.yaml
               - key: log4j-console.properties
                 path: log4j-console.properties
+        - name: flink-checkpoints
+          persistentVolumeClaim:
+            claimName: flink-checkpoint-pvc

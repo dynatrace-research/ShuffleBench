@@ -5,7 +5,12 @@ metadata:
   labels:
     strimzi.io/cluster: theodolite-kafka
 spec:
-  partitions: 100
+  partitions: 4
   replicas: 1
   config:
     message.timestamp.type: LogAppendTime
+    # Bound disk like the other topics (broker default is 1h). The latency
+    # exporter consumes output continuously, so 10 min of headroom is ample and
+    # keeps output off the critical path of the broker disk-full failure.
+    retention.ms: "600000"
+    retention.bytes: "21474836480"

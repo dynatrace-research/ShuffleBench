@@ -1,43 +1,22 @@
 plugins {
     id 'java'
     id "application"
-    id 'com.google.cloud.tools.jib' version '3.3.1'
+    id 'com.google.cloud.tools.jib'
 }
 
 application {
     mainClass = "com.dynatrace.research.shufflebench.KafkaStreamsShuffle"
 }
 
-java {
-    toolchain {
-        languageVersion.set(JavaLanguageVersion.of(11))
-    }
-    withJavadocJar()
-    withSourcesJar()
-}
-
-group = 'com.dynatrace'
-version = '1.0-SNAPSHOT'
-
-repositories {
-    mavenCentral()
-}
-
 dependencies {
     implementation project(':commons')
-    implementation 'org.apache.kafka:kafka-streams:3.5.0'
-    implementation 'org.apache.logging.log4j:log4j-api:2.19.0'
-    implementation 'org.apache.logging.log4j:log4j-core:2.19.0'
-    implementation 'org.apache.logging.log4j:log4j-slf4j-impl:2.19.0'
-    implementation 'io.smallrye.config:smallrye-config:3.2.1'
-    implementation 'com.dynatrace.hash4j:hash4j:0.9.0'
-    testImplementation group: 'org.junit.jupiter', name: 'junit-jupiter-api', version: '5.9.1'
-    testRuntimeOnly group: 'org.junit.jupiter', name: 'junit-jupiter-engine', version: '5.9.1'
-    testImplementation group: 'org.assertj', name: 'assertj-core', version: '3.23.1'
-}
-
-test {
-    useJUnitPlatform()
+    implementation "org.apache.kafka:kafka-streams:${kafkaStreamsVersion}"
+    implementation "org.apache.logging.log4j:log4j-api:${log4jVersion}"
+    implementation "org.apache.logging.log4j:log4j-core:${log4jVersion}"
+    implementation "org.apache.logging.log4j:log4j-slf4j-impl:${log4jVersion}"
+    implementation "io.smallrye.config:smallrye-config:${smallryeConfigVersion}"
+    implementation "com.dynatrace.hash4j:hash4j:${hash4jVersion}"
+    testImplementation "org.assertj:assertj-core:${assertjVersion}"
 }
 
 jib {
@@ -68,3 +47,4 @@ jib {
     }
     container.mainClass = application.getMainClass().get()
 }
+

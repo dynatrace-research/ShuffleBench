@@ -5,7 +5,22 @@ metadata:
   labels:
     strimzi.io/cluster: theodolite-kafka
 spec:
-  partitions: 100
+  # 4w RTM profile: keep Kafka source partitions aligned with shuffle partitions
+  # so source/stateful long-running tasks fit the 4-worker slot budget.
+  partitions: 4
   replicas: 1
   config:
     message.timestamp.type: LogAppendTime
+    # Disk-footprint sizing (this bit us: broker volume filled on the 2nd
+    # repetition). The load generator emits RECORD_SIZE_BYTES=1024 at up to ~1M
+    # msg/s => ~1 GB/s into `input`. With 3 brokers (replicas=1) and time-based
+    # retention, steady-state broker disk ~= retention_window * 1 GB/s / 3.
+    # At 30 min that is ~600 GB/broker for `input` alone; because the window is
+    # longer than one repetition, rep 2 stacks on rep 1's still-retained data and
+    # overruns the 1000Gi/broker claim ("No space left on device" during log
+    # recovery). The RTM consumer keeps up (low lag), so retention only needs
+    # headroom for transient lag: 10 min => ~200 GB/broker, a safe margin.
+    retention.ms: "600000"
+    # Hard ceiling per partition as belt-and-suspenders if time pruning ever lags:
+    # ~80 GB/partition bounds disk even under a runaway producer burst.
+    retention.bytes: "85899345920"

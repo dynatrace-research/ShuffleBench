@@ -4,31 +4,12 @@
 plugins {
     id 'java'
     id "application"
-    id 'com.github.johnrengelman.shadow' version '7.1.2'
-    id 'com.google.cloud.tools.jib' version '3.3.1'
+    id 'com.github.johnrengelman.shadow'
+    id 'com.google.cloud.tools.jib'
 }
 
 application {
     mainClass = "com.dynatrace.research.shufflebench.FlinkShuffle"
-}
-
-java {
-    toolchain {
-        languageVersion.set(JavaLanguageVersion.of(11))
-    }
-    withJavadocJar()
-    withSourcesJar()
-}
-
-group = 'com.dynatrace'
-version = '1.0-SNAPSHOT'
-
-ext {
-    flinkVersion = '1.17.0'
-}
-
-repositories {
-    mavenCentral()
 }
 
 // NOTE: We cannot use "compileOnly" or "shadow" configurations since then we could not run code
@@ -50,19 +31,18 @@ dependencies {
     implementation "org.apache.flink:flink-clients:${flinkVersion}"
     // Dependencies that should be part of the shadow jar, e.g.
     // connectors. These must be in the flinkShadowJar configuration!
-    flinkShadowJar "org.apache.flink:flink-connector-kafka:${flinkVersion}"
+    flinkShadowJar "org.apache.flink:flink-connector-kafka:${flinkKafkaConnectorVersion}"
+    flinkShadowJar "org.apache.flink:flink-connector-base:${flinkVersion}"
     // flinkShadowJar "org.apache.flink:flink-statebackend-rocksdb:${flinkVersion}"
     // flinkShadowJar "org.apache.flink:flink-metrics-prometheus:${flinkVersion}"
     // flinkShadowJar "org.apache.flink:flink-runtime-web:${flinkVersion}" // For debugging
-    runtimeOnly 'org.apache.logging.log4j:log4j-api:2.19.0'
-    runtimeOnly 'org.apache.logging.log4j:log4j-core:2.19.0'
-    runtimeOnly 'org.apache.logging.log4j:log4j-slf4j-impl:2.19.0'
+    runtimeOnly "org.apache.logging.log4j:log4j-api:${log4jVersion}"
+    runtimeOnly "org.apache.logging.log4j:log4j-core:${log4jVersion}"
+    runtimeOnly "org.apache.logging.log4j:log4j-slf4j-impl:${log4jVersion}"
     flinkShadowJar project(':commons')
-    flinkShadowJar 'io.smallrye.config:smallrye-config:3.2.1'
-    flinkShadowJar 'com.dynatrace.hash4j:hash4j:0.9.0'
-    testImplementation group: 'org.junit.jupiter', name: 'junit-jupiter-api', version: '5.9.1'
-    testRuntimeOnly group: 'org.junit.jupiter', name: 'junit-jupiter-engine', version: '5.9.1'
-    testImplementation group: 'org.assertj', name: 'assertj-core', version: '3.23.1'
+    flinkShadowJar "io.smallrye.config:smallrye-config:${smallryeConfigVersion}"
+    flinkShadowJar "com.dynatrace.hash4j:hash4j:${hash4jVersion}"
+    testImplementation "org.assertj:assertj-core:${assertjVersion}"
 }
 // make compileOnly dependencies available for tests:
 sourceSets {
@@ -74,9 +54,6 @@ sourceSets {
 }
 run.classpath = sourceSets.main.runtimeClasspath
 
-test {
-    useJUnitPlatform()
-}
 
 shadowJar {
     configurations = [project.configurations.flinkShadowJar]
@@ -84,8 +61,9 @@ shadowJar {
 
 jib {
     from {
-        image =  "flink:${flinkVersion}"
-        platforms {
+        // image =  "flink:${flinkVersion}-java21"
+        image = flinkBaseImage.toString()
+        /*platforms {
             platform {
                 architecture = "amd64"
                 os = "linux"
@@ -94,7 +72,7 @@ jib {
                 architecture = "arm64"
                 os = "linux"
             }
-        }
+        }*/
     }
     to {
         // image = ${imageRepository}/${project.name}:${imageTag}

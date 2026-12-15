@@ -1,0 +1,31 @@
+# efs-storage-class.yaml — Reference template
+# ──────────────────────────────────────────────────────────────────────────
+# The efs-setup.sh script creates this StorageClass automatically with the
+# correct fileSystemId.  This file is kept as documentation / for manual use.
+#
+# To apply manually, replace <EFS_FILE_SYSTEM_ID> with your actual FS ID:
+#   sed 's/<EFS_FILE_SYSTEM_ID>/fs-0abc123def/' efs-storage-class.yaml | kubectl apply -f -
+# ──────────────────────────────────────────────────────────────────────────
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: efs-sc
+provisioner: efs.csi.aws.com
+# Delete = access point is removed when PVC is deleted (clean up after yourself)
+# Retain = data survives PVC deletion (use for fault recovery / production)
+reclaimPolicy: Retain
+volumeBindingMode: Immediate       # PV created as soon as PVC is applied
+allowVolumeExpansion: true         # allows future PVC resize (no-op for EFS, but safe)
+parameters:
+  # Dynamic provisioning — each PVC gets its own EFS Access Point
+  provisioningMode: efs-ap
+  fileSystemId: "<EFS_FILE_SYSTEM_ID>"
+  # Directory permissions and ownership for the access point root
+  directoryPerms: "700"
+  uid: "9999"          # Flink container user (_flink_)
+  gid: "9999"          # Flink container group
+  # All access points are created under this base path
+  basePath: "/dynamic-provisioning"
+mountOptions:
+  # Encrypt data in transit (NFS over TLS)
+  - tls
