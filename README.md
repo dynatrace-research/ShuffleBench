@@ -2,12 +2,13 @@
 
 A benchmark for generic, large-scale shuffle operations on continuous stream of data, implemented with state-of-the-art stream processing frameworks.
 
-Currently, we provide implementations for the following frameworks:
+This branch holds the code and experiment material of our latency-cost study of the following frameworks:
 
-* [Apache Flink](https://flink.apache.org/)
-* [Apache Spark (Structured Streaming)](https://spark.apache.org/)
-* [Apache Kafka Streams](https://kafka.apache.org/documentation/streams/)
-* [Hazlecast (with its Jet engine)](https://hazelcast.com/)
+* [Apache Flink](https://flink.apache.org/) 2.0
+* [Apache Spark (Structured Streaming)](https://spark.apache.org/) 4.3, with micro-batch and Real-Time Mode
+* [Apache Kafka Streams](https://kafka.apache.org/documentation/streams/) 4.2
+
+The study runs ShuffleBench's stateful shuffle workload (matching, shuffle by rule, and an aggregation with keyed state per rule) and, added on this branch, a stateless filter workload without shuffle or state.
 
 Additionally, a load generator and a tool for measuring and exporting the latency are provided.
 
@@ -20,6 +21,8 @@ Theodolite benchmark specifications for ShuffleBench can be found in [`kubernete
 
 To engage at a lower level, you can also run the benchmark implementations and the load generator manually using the Kubernetes manifests in [`kubernetes`](kubernetes) or run the provided container images or the Java applications directly.
 
+The experiment definitions, analysis scripts, and figures of the latency-cost study are in [`evaluation/latency-cost`](evaluation/latency-cost), together with instructions to reproduce the paper's figures and tables from the raw results (archived on Zenodo: <https://doi.org/10.5281/zenodo.25236916>).
+
 ## Build and Package Project
 
 Gradle is used to build, test, and package the benchmark implementations, the load generator, and the latency exporter tool.
@@ -31,20 +34,29 @@ To build all subprojects, run:
 
 ## Build and Publish Images
 
-Except the Shufflebench implementations for Spark, all implementations can be packaged as container images and pushed to a registry using Jib by running:
+Except the ShuffleBench implementations for Spark, all implementations can be packaged as container images and pushed to a registry using Jib by running:
 
 ```sh
 ORG_GRADLE_PROJECT_imageRepository=<your.registry.com>/shufflebench ./gradlew jib
 ```
 
-For Spark, we have to build and push the image manually (e.g., using the Docker deamon):
+The Flink image builds on a Flink 2.0 base image with Java 21 (`flinkBaseImage` in `gradle.properties`, built from `shuffle-flink/Dockerfile`).
+
+For Spark, we have to build and push the image manually (e.g., using the Docker daemon):
 
 ```sh
-docker build -t <your.registry.com>/shufflebench/shufflebench-spark shuffle-spark/
-docker push <your.registry.com>/shufflebench/shufflebench-spark
+./gradlew :shuffle-spark:shadowJar
+docker build -t <your.registry.com>/shufflebench/shuffle-spark:<tag> shuffle-spark/
+docker push <your.registry.com>/shufflebench/shuffle-spark:<tag>
 ```
 
+The Kubernetes manifests refer to `your.registry.example/shufflebench/...`; replace it with your registry (see [`evaluation/latency-cost/README.md`](evaluation/latency-cost/README.md#images) for the image tags of the study).
+
 ## How to Cite
+
+If you use this latency-cost study or its material in your research, please cite:
+
+> Adriano Marques Garcia, Adriano Vogel, Sören Henning, Otmar Ertl, and Rick Rabiser. Latency–Cost Benchmarking Analysis of Stream Processing Frameworks. Under submission to *Proceedings of the VLDB Endowment (PVLDB)*. Artifact: [10.5281/zenodo.25236916](https://doi.org/10.5281/zenodo.25236916)
 
 If you use ShuffleBench in your research, please cite:
 

@@ -1,0 +1,6 @@
+# Raw results: download from Zenodo (see data/README.md).
+data/raw/
+__pycache__/
+# Executions written by experiments/generate.py.
+experiments/stateful/*w/
+experiments/stateless/*w/

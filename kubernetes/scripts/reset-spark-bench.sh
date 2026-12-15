@@ -8,7 +8,7 @@
 #   2. Wipes the Spark checkpoint directory on the EFS PVC (spark-checkpoint-pvc)
 #      so Spark cannot resume from stale Kafka offsets.
 #   3. Deletes and recreates the input/output Kafka topics from the Spark
-#      tuned manifests, so offsets restart at 0.
+#      manifests, so offsets restart at 0.
 #
 # What it does NOT touch:
 #   - EKS cluster, node groups, VPC, subnets, security groups
@@ -18,18 +18,11 @@
 #
 # Usage:
 #   ./reset-spark-bench.sh                                   # default execution name
-#   ./reset-spark-bench.sh shufflebench-rtm-4w-03-spark-rtm  # specific execution
+#   ./reset-spark-bench.sh shufflebench-7w-spark-mb-tws-sel1000-ss08192  # specific execution
 set -euo pipefail
 
-EXEC="${1:-shufflebench-rtm-4w-05-spark-rtm-tuned}"
-# Auto-pick the manifest dir from the execution name: scenarios 03/04 use the
-# base (untuned) deployment, 05 uses the tuned one. Override via SPARK_DIR=...
-if [[ -z "${SPARK_DIR:-}" ]]; then
-  case "$EXEC" in
-    *03-spark-microbatch*|*04-spark-rtm-basic*) SPARK_DIR="shuffle-sparkStructuredStreaming" ;;
-    *)                                          SPARK_DIR="shuffle-sparkStructuredStreaming" ;;
-  esac
-fi
+EXEC="${1:-shufflebench-7w-spark-rtm-tws-sel1000-ss08192}"
+SPARK_DIR="${SPARK_DIR:-shuffle-sparkStructuredStreaming}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 K8S_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 echo "### Using SPARK_DIR=${SPARK_DIR} for topic specs."
@@ -118,7 +111,7 @@ cat <<EOF
 
 ### Done.
 Re-apply the execution, e.g.:
-  kubectl apply -f experiments/Spark-RTM-paper/4w/05-spark-rtm-tuned/execution.yaml
+  kubectl apply -f ../evaluation/latency-cost/experiments/stateful/7w/spark-rtm-tws-sel1000-ss08192/execution.yaml
 
 Verify after ~90s:
   BROKER=\$(kubectl get pod -l strimzi.io/cluster=theodolite-kafka,strimzi.io/component-type=kafka -o jsonpath='{.items[0].metadata.name}')

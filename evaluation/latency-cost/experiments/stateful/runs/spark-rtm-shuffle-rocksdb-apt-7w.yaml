@@ -1,0 +1,380 @@
+# DIAGNOSTIC RUN: Arm C 7w, async progress tracking ON in both queries (Spark 4.3 default for it), 3g heap, 3 repetitions.
+apiVersion: theodolite.rocks/v1beta1
+kind: execution
+metadata:
+  name: shufflebench-7w-spark-rtm-shuffle-rocksdb-apt-sel1000-ss08192
+spec:
+  benchmark: shuffle-spark
+  load:
+    loadType: MessagesPerSecond
+    loadValues:
+    - 250000
+  resources:
+    resourceType: Instances
+    resourceValues:
+    - 7
+  slos:
+  - name: lagTrend
+    properties:
+      warmup: 180
+  - name: lagTrend_shuffle
+    properties:
+      warmup: 180
+  - name: input_throughput
+    properties:
+      warmup: 180
+  - name: output_throughput
+    properties:
+      warmup: 180
+  - name: latency_p50
+    properties:
+      warmup: 180
+  - name: latency_p90
+    properties:
+      warmup: 180
+  - name: latency_p95
+    properties:
+      warmup: 180
+  - name: latency_p99
+    properties:
+      warmup: 180
+  - name: latency_p05_total
+    properties:
+      warmup: 180
+  - name: latency_p10_total
+    properties:
+      warmup: 180
+  - name: latency_p25_total
+    properties:
+      warmup: 180
+  - name: latency_p50_total
+    properties:
+      warmup: 180
+  - name: latency_p75_total
+    properties:
+      warmup: 180
+  - name: latency_p90_total
+    properties:
+      warmup: 180
+  - name: latency_p95_total
+    properties:
+      warmup: 180
+  - name: latency_p99_total
+    properties:
+      warmup: 180
+  - name: latency_p999_total
+    properties:
+      warmup: 180
+  - name: latency_raw_total
+    properties:
+      warmup: 180
+  - name: consumer_lag
+    properties:
+      warmup: 180
+  - name: node_cpu_sut_pct
+    properties:
+      warmup: 180
+  - name: node_cpu_manager_pct
+    properties:
+      warmup: 180
+  - name: node_cpu_loadgen_pct
+    properties:
+      warmup: 180
+  - name: node_cpu_infra_pct
+    properties:
+      warmup: 180
+  - name: node_cpu_kafka_pct
+    properties:
+      warmup: 180
+  - name: node_memory_sut_bytes
+    properties:
+      warmup: 180
+  - name: node_memory_manager_bytes
+    properties:
+      warmup: 180
+  - name: node_memory_loadgen_bytes
+    properties:
+      warmup: 180
+  - name: node_memory_infra_bytes
+    properties:
+      warmup: 180
+  - name: node_network_rx_sut_bps
+    properties:
+      warmup: 180
+  - name: node_network_rx_manager_bps
+    properties:
+      warmup: 180
+  - name: node_network_rx_loadgen_bps
+    properties:
+      warmup: 180
+  - name: node_network_rx_infra_bps
+    properties:
+      warmup: 180
+  - name: node_network_tx_sut_bps
+    properties:
+      warmup: 180
+  - name: node_network_tx_manager_bps
+    properties:
+      warmup: 180
+  - name: node_network_tx_loadgen_bps
+    properties:
+      warmup: 180
+  - name: node_network_tx_infra_bps
+    properties:
+      warmup: 180
+  execution:
+    metric: capacity
+    strategy:
+      name: FullSearch
+    duration: 1200
+    loadGenerationDelay: 90
+    repetitions: 3
+  configOverrides:
+  - patcher:
+      type: GenericResourcePatcher
+      resource: input-topic.yaml
+      properties:
+        path: spec/partitions
+        type: integer
+    value: '7'
+  - patcher:
+      type: GenericResourcePatcher
+      resource: output-topic.yaml
+      properties:
+        path: spec/partitions
+        type: integer
+    value: '7'
+  - patcher:
+      type: GenericResourcePatcher
+      resource: input-shuffle-topic.yaml
+      properties:
+        path: spec/partitions
+        type: integer
+    value: '7'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: MATCHER_ZIPF_NUM_RULES
+    value: '100000'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: MATCHER_ZIPF_TOTAL_SELECTIVITY
+    value: '0.1'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: MATCHER_ZIPF_S
+    value: '0.0'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: CONSUMER_INIT_COUNT_RANDOM
+    value: 'true'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: CONSUMER_OUTPUT_RATE
+    value: '1'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: CONSUMER_STATE_SIZE_BYTES
+    value: '8192'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_STATEFUL_MODE
+    value: rtm-native-shuffle
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_ASYNC_PROGRESS_TRACKING
+    value: 'true'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_EXECUTOR_MEMORY
+    value: 3g
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_EXECUTOR_CORES
+    value: '2'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_CORES_MAX
+    value: '14'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_TASK_CPUS
+    value: '1'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_LOCALITY_WAIT
+    value: 30s
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_SQL_SHUFFLE_PARTITIONS
+    value: '7'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_TRIGGER_MODE
+    value: realtime
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_TRIGGER_REALTIME
+    value: 2000 milliseconds
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_MIN_BATCH_DURATION
+    value: 100ms
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_REALTIME_MODE_ENABLED
+    value: 'true'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_TRIGGER_MB_INTERVAL
+    value: 200 milliseconds
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_KAFKA_RTM_PREFERRED_LOCATIONS
+    value: 'true'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_RTM_NATIVE_SNAPSHOT_MODE
+    value: local-disk
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_RTM_NATIVE_SNAPSHOT_INTERVAL_MS
+    value: '2000'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_RTM_NATIVE_SNAPSHOT_DIR
+    value: /tmp/spark/rtm-state
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_RTM_NATIVE_STATE_BACKEND
+    value: spark-statestore
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_RTM_NATIVE_SNAPSHOT_MODE
+    value: none
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_ROCKSDB_CHANGELOG_CHECKPOINTING
+    value: 'true'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_MIN_DELTAS_FOR_SNAPSHOT
+    value: '10'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_MIN_BATCHES_TO_RETAIN
+    value: '100'
+  - patcher:
+      type: EnvVarPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        container: spark-submit
+        variableName: SPARK_STATE_STORE_PROVIDER
+    value: org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+  - patcher:
+      type: NodeSelectorPatcher
+      resource: spark-master-deployment.yaml
+      properties:
+        variableName: type
+    value: manager
+  - patcher:
+      type: NodeSelectorPatcher
+      resource: spark-worker-deployment.yaml
+      properties:
+        variableName: type
+    value: sut
+  - patcher:
+      type: NodeSelectorPatcher
+      resource: shuffle-load-generator-deployment.yaml
+      properties:
+        variableName: type
+    value: loadgen
+  - patcher:
+      type: NodeSelectorPatcher
+      resource: shuffle-latency-exporter-deployment.yaml
+      properties:
+        variableName: type
+    value: infra

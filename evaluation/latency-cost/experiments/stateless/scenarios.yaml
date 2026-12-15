@@ -1,0 +1,110 @@
+# ─────────────────────────────────────────────────────────────────
+# Stateless (filter) study scenarios, Spark 4.3.
+#
+# Every system runs the filter: a record is forwarded once iff it matches >= 1 rule
+# (selectivity 0.1, 32 B output). No shuffle, no state. Settings not listed here
+# come from shared-config.yaml, which equals the stateful study's except for
+# worker_counts, state size and spark_task_cpus (see its header).
+#
+# Load: each load-generator pod produces 250k records/s (default_load_ladder), so
+#   1M records/s = load_generators: 4,  2M records/s = load_generators: 8.
+# The load is part of the scenario name (-1m / -2m), so the two loads of one
+# system and worker count never share an execution name.
+# Kafka brokers are a cluster setting, not per execution (the 4.1.1 study used
+# 2 brokers at 1M and 5 at 2M); see README.md.
+# Names must stay <= 63 characters: shufflebench-<W>w-<scenario>-sel1000-ss00032.
+# ─────────────────────────────────────────────────────────────────
+
+flink-filter-1m:
+  framework: flink
+  description: "Flink stateless filter (source -> filter -> sink, one chained task), 1M records/s"
+  processing_mode: "filter"
+  load_generators: 4
+
+flink-filter-2m:
+  framework: flink
+  description: "Flink stateless filter (source -> filter -> sink, one chained task), 2M records/s"
+  processing_mode: "filter"
+  load_generators: 8
+
+# One stream thread per pod (cluster default kstreams_num_stream_threads = 1): the
+# filter is one stage, so one thread per stage, as Flink's one task and Spark's one slot.
+kstreams-filter-1m:
+  framework: kstreams
+  description: "Kafka Streams stateless filter (no repartition, no state store), 1M records/s"
+  processing_mode: "filter"
+  load_generators: 4
+
+kstreams-filter-2m:
+  framework: kstreams
+  description: "Kafka Streams stateless filter (no repartition, no state store), 2M records/s"
+  processing_mode: "filter"
+  load_generators: 8
+
+# Spark Real-Time Mode filter. Async progress tracking: Spark 4.3 default (on for
+# stateless RTM). Trigger 2 s and min batch 100 ms from shared-config, as stateful.
+spark-rtm-filter-1m:
+  framework: spark
+  description: "Spark Real-Time Mode stateless filter (MapPartitionsExec), 1M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "realtime"
+  spark_realtime_mode_enabled: "true"
+  load_generators: 4
+
+spark-rtm-filter-2m:
+  framework: spark
+  description: "Spark Real-Time Mode stateless filter (MapPartitionsExec), 2M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "realtime"
+  spark_realtime_mode_enabled: "true"
+  load_generators: 8
+
+# Control: the same RTM filter with async progress tracking OFF (the 4.1.1 behaviour).
+# Run at the RTM provisioning point only; shows how much of the result is the 4.3 default.
+spark-rtm-filter-sync-1m:
+  framework: spark
+  description: "Spark RTM stateless filter, async progress tracking off (control), 1M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "realtime"
+  spark_realtime_mode_enabled: "true"
+  spark_async_progress_tracking: false
+  load_generators: 4
+
+spark-rtm-filter-sync-2m:
+  framework: spark
+  description: "Spark RTM stateless filter, async progress tracking off (control), 2M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "realtime"
+  spark_realtime_mode_enabled: "true"
+  spark_async_progress_tracking: false
+  load_generators: 8
+
+# Spark micro-batch filter: same job, ProcessingTime trigger at spark_trigger_mb_interval
+# (200 ms, as spark-mb-tws in the stateful study).
+spark-mb-filter-1m:
+  framework: spark
+  description: "Spark micro-batch stateless filter (same MapPartitionsExec, 200 ms trigger), 1M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "processing"
+  spark_realtime_mode_enabled: "false"
+  load_generators: 4
+
+spark-mb-filter-2m:
+  framework: spark
+  description: "Spark micro-batch stateless filter (same MapPartitionsExec, 200 ms trigger), 2M records/s"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "filter"
+  spark_kafka_rtm_preferred_locations: false   # upstream Kafka source, as spark-rtm-tws
+  spark_trigger_mode: "processing"
+  spark_realtime_mode_enabled: "false"
+  load_generators: 8

@@ -1,0 +1,318 @@
+# ─────────────────────────────────────────────────────────────────
+# STATELESS (filter) study. This file is a copy of
+# ../stateful/shared-config.yaml with ONLY these values changed
+# (check with: diff ../stateful/shared-config.yaml shared-config.yaml):
+#   worker_counts       3-20 (Spark RTM needed 16 workers at 2M records/s)
+#   state_sizes_sweep   [32]  (filter output value: 32 B, as in the earlier study)
+#   spark_task_cpus     "2"   (1 task slot per worker: the filter is one stage;
+#                              same rule as the stateful study, one slot per stage)
+#   kafka_consumer_*    consumer fetch sizes of the 4.1.1 study, same for all three
+#                       systems: at 1M a partition carries
+#                       170-330 MB/s and the 1 MiB default capped every system.
+#   run_name_tag        "-f10m" (execution names of the runs with these fetch sizes)
+# Everything else (pods, JVM, other Kafka client settings, intervals, durations,
+# SLOs) equals the stateful study. Loads (1M / 2M) are set per scenario in scenarios.yaml.
+# Generate with: ../generate.py --dir .
+# The original stateful header follows; read "filter" for the processing paths.
+# ─────────────────────────────────────────────────────────────────
+#
+# Shared parameters for the STATEFUL RTM-native-shuffle benchmark suite.
+#
+# Design: a factorial sweep over
+#     framework  ×  selectivity  ×  state size  ×  cluster size
+# where every framework runs its STATEFUL path:
+#     Flink         processing.mode=stateful  (matcher -> keyBy -> aggregate)
+#     Kafka Streams processing.mode=stateful  (matcher -> repartition -> counter)
+#     Spark RTM     SPARK_STATEFUL_MODE=rtm-native-shuffle
+#                   (two-stage native pipeline; Kafka repartition hop between
+#                    the stateless matcher and the in-heap stateful counter)
+#
+# Edit values here, then run ./generate.py to regenerate the per-cluster,
+# per-scenario, per-selectivity, per-state-size execution YAMLs.
+# ─────────────────────────────────────────────────────────────────
+
+# ── Cluster sizes to generate executions for ──
+# Add or remove worker counts here; all per-cluster knobs
+# (partitions, flink_parallelism, spark shuffle partitions) are
+# derived automatically as = workers. kstreams uses 1 thread/pod always.
+worker_counts: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+# ── Selectivity (held FIXED for the state-size study) ──
+# Fraction of input records that match at least one rule and are forwarded to
+# the stateful counter. Held at a single value so state size is the isolated
+# variable; add more entries only if you want a 2-D selectivity × state-size grid.
+selectivities_sweep: [0.1]
+
+# ── State-size sweep (the PRIMARY novel lever) ──
+# Size in bytes of the per-key in-heap State byte[] (CONSUMER_STATE_SIZE_BYTES).
+# Minimum 32 (enforced by AdvancedStateConsumer.requireStateSizeGteDefault).
+# Total state ≈ number_of_distinct_matchKeys × state_size, so this scales the
+# stateful footprint (heap/GC for the native RTM counter; async-snapshot volume;
+# RocksDB value size for Flink/KStreams) INDEPENDENTLY of the input record size
+# (RECORD_SIZE_BYTES, set on the load generator). It also sets the OUTPUT record
+# size, since the counter emits the whole state array on flush.
+state_sizes_sweep: [32]   # stateless study: 32 B output value (stateful: 8192)
+
+# ── Execution timing (applies to all scenarios) ──
+duration: 1200                        # total experiment duration per load step (s)
+repetitions: 3
+warmup: 180 # SLO warmup window (s)
+load_gen_delay: 90                  # seconds between SUT-ready and load start
+                                     # Sized to cover Spark RTM's worst-case cold start
+                                     # (executor registration + query planning + first
+                                     # epoch + first Kafka fetch, observed up to ~2 min).
+                                     # Spark uses startingOffsets=latest, so the query
+                                     # must be actively consuming BEFORE load starts or
+                                     # all partitions inherit a startup backlog that RTM
+                                     # drains slowly and inflates p99. Uniform across
+                                     # frameworks (Flink/KStreams just idle) for fair
+                                     # comparison.
+search_strategy: "FullSearch"         # Theodolite search strategy: FullSearch | LinearSearch
+
+# ── Workload matching rules ──
+matcher_zipf_num_rules: "100000"
+
+# ── Capacity-search load ladders (messages/sec, TOTAL offered load) ──
+# metric=capacity + LinearSearch walks each ladder upward and reports the
+# highest load that still meets the `lag trend` SLO. LinearSearch stops at
+# the first failing step, so a generous top end is cheap.
+#
+# Different engines and cluster sizes saturate at very different rates, so
+# the ladder is a MATRIX keyed by scenario name and cluster name.
+# Resolution priority in generate.py (highest first):
+#   1. scenarios.yaml   scenario['load_per_cluster'][<cluster>]
+#   2. scenarios.yaml   scenario['load']                 (scalar applied to all clusters)
+#   3. shared-config    load_ladders[<scenario>][<cluster>]
+#   4. shared-config    load_ladders[<scenario>]['default']
+#   5. shared-config    default_load_ladder
+#
+# CALIBRATION: over-provision the top end — LinearSearch stops early when
+# a step fails, so a too-tall ladder costs nothing when the framework
+# can't reach it and saves a re-run when it can.
+#load_ladders:
+#  spark-rtm-filter:
+#    3w:  "[250000]"
+#    4w:  "[250000]"
+#    16w: "[100000, 130000, 160000, 200000]"
+#  spark-mb-filter:
+#    3w:  "[7500]"
+#    4w:  "[10000, 15000, 20000, 25000]"
+#    16w: "[40000, 55000, 70000, 90000]"
+#  flink-filter:
+#    3w:  "[175000]"
+#    4w:  "[225000]"
+#    16w: "[200000, 260000, 320000, 400000]"
+#  kstreams-filter:
+#    3w:  "[175000]"
+#    4w:  "[225000]"
+#    16w: "[160000, 200000, 250000, 300000]"
+
+# Fallback ladder used only when no other lookup step matches. Kept small
+# so an accidentally-unmapped scenario surfaces immediately as "very low
+# capacity" rather than silently taking hours.
+default_load_ladder: "[250000]"
+
+# ── Dynamic-scaling phase (matching Spark RTM anchor throughput) ─────
+# The `clusters` block above defines the ANCHOR sizes (4w, 16w). To run
+# other frameworks at a size that matches the RTM anchor capacity, add
+# separate scenarios in scenarios.yaml with:
+#     workers_per_cluster:      {4w: <N>, 16w: <M>}
+# and optionally override the derived parallelism knobs (defaults are
+# derived from the resolved worker count):
+#     flink_parallelism_per_cluster:               {4w: <N>, 16w: <M>}
+#     spark_sql_shuffle_partitions_per_cluster:    {4w: <N>, 16w: <M>}
+#     kstreams_num_stream_threads_per_cluster:     {4w: 1,   16w: 1}
+# When workers_per_cluster is set, generate.py uses it verbatim for
+# Theodolite's resourceValues and for cores.max / shuffle partitions.
+# See scenarios.yaml for concrete examples.
+
+# ── Benchmark workload (shared across all scenarios) ──
+# NOTE: matcher_zipf_total_selectivity is intentionally NOT set here — it is
+# swept per execution from `selectivities_sweep`.
+matcher_zipf_s: "0.0"
+consumer_init_count_random: "true"
+consumer_output_rate: "1"            # emit on every match (each key aggregates then flushes)
+# NOTE: consumer_state_size_bytes is NOT read from here — it is swept per
+# execution from `state_sizes_sweep` above. Left documented for reference only:
+# it sizes the per-key State byte[] (>= 32B; first bytes hold count/sum/start-ts/
+# end-ts, remainder filled from the record payload).
+
+# ── Spark resource defaults (slot-shape contract: 1 task/worker per stage) ──
+# NOTE: rtm-native-shuffle runs TWO RTM queries (matcher + counter), so each
+# worker hosts one matcher task AND one counter task. Watch per-worker CPU.
+# Heap raised 1024m -> 3g: the two continuously-allocating RTM tasks (record
+# deserialization + per-key byte[] state + output arrays) caused frequent GC on
+# the old c7i.large-era 1g heap, producing per-executor GC stragglers. m6in.large
+# has 8 GiB, so 3g heap + overhead + offheap still leaves page-cache/OS headroom.
+spark_executor_memory: "3g"
+spark_executor_cores: "2"
+spark_task_cpus: "2"   # stateless study: 1 slot per worker (one stage); stateful: "1" (2 slots)
+spark_locality_wait: "0"
+
+# ── Flink defaults ──
+# Filter is stateless, so checkpointing only commits Kafka offsets. Kept on at
+# the 2 s anchor cadence for parity with the stateful suite; set
+# flink_checkpointing_enable: "false" if you want to measure the pure filter
+# with no periodic offset commit at all.
+flink_checkpointing_interval_ms: "2000"
+flink_delivery_guarantee: "AT_LEAST_ONCE"
+flink_checkpointing_enable: "true"
+flink_kafka_enable_auto_commit: "false"
+
+# ── State backend (applied uniformly to Flink and Spark structured-streaming arms) ──
+# "heap"   : Flink → shuffle-flink-hashmap (HashMapStateBackend, full snapshots)
+#            Spark → HDFSBackedStateStoreProvider (in-heap HashMap, full snapshots)
+#            rtm-native-shuffle → application-managed HashMap + async snapshotter
+# "rocksdb": Flink → shuffle-flink (RocksDB, incremental checkpoints)
+#            Spark → RocksDBStateStoreProvider (RocksDB, changelog checkpoints)
+#            rtm-native-shuffle → embedded RocksDB (changelog + SST snapshots to EFS)
+# rtm-native-shuffle now follows this knob via an embedded RocksDB store, overridable
+# per-scenario with spark_rtm_native_state_backend.
+# kstreams is always RocksDB (no heap alternative).
+state_backend: "rocksdb"
+
+# ── Kafka Streams defaults ──
+kstreams_commit_interval_ms: "2000"
+kstreams_processing_guarantee: "at_least_once"
+# 64 MiB — 2× the per-worker state footprint at 100k keys / 24 workers × 8192 B.
+# Default (10 MB) is too small and yields almost no changelog deduplication.
+kstreams_cache_max_bytes_buffering: "67108864"
+
+# ── Spark trigger defaults (RTM; filter is on the RTM allowlist) ──
+# In OSS Spark 4.1.1 RTM these knobs are the *coordination cadence*, not
+# per-record flush timers — records inside a long-running mapPartitions
+# iteration flow continuously regardless of trigger cadence.
+#   spark_trigger_realtime      = how often the engine closes the current
+#                                 iteration, commits Kafka offsets to
+#                                 /tmp/spark/checkpoint, and starts a new
+#                                 one. Effectively: the offset-commit /
+#                                 checkpoint cadence.
+#   spark_min_batch_duration    = minimum lifetime of each iteration;
+#                                 stops the engine from thrashing at low
+#                                 load.
+#
+# EMPIRICAL FINDING (stateless filter, this suite):
+#   Coordination boundaries stall records — no data moves while Spark is
+#   closing an iteration, flushing the producer, and writing offsets to
+#   EFS. So a SMALLER trigger interval means MORE frequent stalls, which
+#   *raises* effective steady-state latency, not lowers it. Measurements:
+#       trigger=100ms  minBatch=50ms  -> p50 ~70 ms  (10 boundaries/s)
+#       trigger=2s     minBatch=200ms -> p50 ~6  ms  (0.5 boundaries/s)
+#   With 2 s / 200 ms most records flow through with zero coordination
+#   pause and expose the true hot path (Kafka fetch + matcher lookup +
+#   producer linger + broker ack).
+#
+#   The trigger's real cost sits at the TAIL, not the mean: on failure,
+#   up to `spark_trigger_realtime` seconds of offsets replay (harmless
+#   at-least-once for a stateless filter), and p99 may show small spikes
+#   at each commit boundary. Verify p99 stays healthy before pushing this
+#   value higher.
+#
+# CROSS-FRAMEWORK FAIRNESS: 2 s matches
+#     flink_checkpointing_interval_ms  = 2000
+#     kstreams_commit_interval_ms      = 2000
+# so all three frameworks commit offsets at the same cadence — the
+# fairest knob setting for the filter comparison in the paper.
+spark_trigger_mode: "realtime"
+spark_trigger_realtime: "2000 milliseconds"
+spark_min_batch_duration: "100ms"
+spark_realtime_mode_enabled: "true"
+# Trigger interval for micro-batch stages only (spark-mb-tws and
+# rtm-filter-mb-aggregate stage 2). Independent of spark_trigger_realtime so
+# the RTM / Flink / KStreams 2s fairness anchor is not disturbed when
+# experimenting with shorter MB batch intervals. Unlike RTM (where a shorter
+# trigger *raises* latency by adding more coordination boundaries per second),
+# micro-batch benefits directly from a shorter interval — the p50 latency floor
+# is approximately spark_trigger_mb_interval / 2. Defaults to
+# spark_trigger_realtime so existing single-knob configs need no changes.
+spark_trigger_mb_interval: "200 milliseconds"
+
+# ── State durability cadence (fairness-critical) ──
+# The SST snapshot interval is a COUNT OF EPOCHS, not a duration:
+#
+#     snapshot interval = spark_min_deltas_for_snapshot x spark_trigger_realtime
+#
+# so it silently moves whenever the trigger moves. It was 10 while the realtime
+# trigger was 200 ms, giving the intended 10 x 200 ms = 2 s parity with
+# flink_checkpointing_interval_ms; the trigger later became 2000 ms (200 ms moved
+# to spark_trigger_mb_interval above) and the snapshot interval became 20 s, 10x
+# Flink's, without the value being touched. Re-derive this product whenever
+# spark_trigger_realtime changes.
+#
+# Which value is correct depends on whether the changelog is on:
+#   changelog ON  - state is durable every epoch (2 s) via the changelog, already
+#                   matching Flink; the snapshot only bounds recovery work, and 10
+#                   is Spark's own default (spark.sql.streaming.stateStore.
+#                   minDeltasForSnapshot). Fair, but note recovery replays up to
+#                   10 changelogs (measured 10-16 s) where Flink restores in ~1 s.
+#   changelog OFF - the snapshot is the ONLY durability mechanism, so this product
+#                   IS the durability interval. Use 1 for 2 s parity; leaving 10
+#                   makes state durable every 20 s against Flink's 2 s.
+spark_min_deltas_for_snapshot: 10
+spark_min_batches_to_retain: 100
+
+# ── Changelog checkpointing: ONE switch for every Spark arm that holds state ──
+# false is Spark's own default, confirmed in the source
+# (RocksDB.scala: SQLConfEntry("changelogCheckpointing.enabled","false")) and in
+# the docs ("Changelog checkpointing is disabled by default"), so false is the
+# out-of-the-box Spark configuration rather than a tuned deviation.
+#
+# This drives BOTH implementations. They are separate code paths and must agree,
+# or a cross-arm comparison silently attributes a durability-mechanism difference
+# to the pipeline design:
+#   SPARK_ROCKSDB_CHANGELOG_CHECKPOINTING      -> Spark's engine-managed store:
+#                                                 spark-mb-tws, and stage 2 of
+#                                                 spark-rtm-filter-mb-aggregate
+#   SPARK_RTM_NATIVE_ROCKSDB_CHANGELOG_ENABLED -> the hand-rolled RTM store:
+#                                                 spark-rtm-shuffle-rocksdb
+# The engine-managed conf was hardcoded true in the deployment until now, so
+# those arms ran a non-default mechanism while the RTM arm was set separately.
+# To diverge them deliberately, override one implementation:
+#   spark_rocksdb_changelog_checkpointing / spark_rtm_native_rocksdb_changelog_enabled
+#
+# Turning it on measures what changelog checkpointing costs; it does NOT
+# reproduce Flink's design. Flink's incremental checkpoint is a coordinated cut
+# of state AND source offsets, and neither Spark store here records offsets, so
+# no value of this knob makes an arm Flink-equivalent.
+# When false, pair with spark_min_deltas_for_snapshot: 1 (see above), or state is
+# only durable every min_deltas x trigger.
+spark_changelog_checkpointing: true
+
+# ── rtm-native state snapshot defaults (arm B knobs) ──
+# Consumed by RtmNativeStateSnapshotter on the executors. Only emitted for
+# spark_stateful_mode = rtm-native*; transform-with-state uses Spark's own
+# state store instead.
+#
+# Default is "none" so the plain spark-rtm-shuffle scenario stays the
+# no-durability ablation; scenarios.yaml overrides it to "local-disk" for
+# spark-rtm-shuffle-snap, which is the fair cross-framework arm.
+#
+# The interval matches the 3x 2s fairness anchor above (flink checkpoint /
+# kstreams commit / spark trigger). The directory sits inside the EFS-backed
+# spark-checkpoint-pvc mounted at /tmp/spark, so despite the "local-disk" mode
+# name the snapshots are network-attached and durable across node loss — the
+# same store as Flink's checkpoints. NOTE: because it outlives a run, the
+# spark-master wipe-checkpoint init container must clear it between
+# experiments, or a run hydrates the previous experiment's state.
+spark_rtm_native_snapshot_mode: "local-disk"
+spark_rtm_native_snapshot_interval_ms: "2000"
+spark_rtm_native_snapshot_dir: "/tmp/spark/rtm-state"
+
+# ── Node placement (matches 4-/16-worker cluster.yaml) ──
+node_master: "manager"               # spark-master / flink jobmanager
+node_sut: "sut"                      # spark-worker / flink TM / kstreams pods
+node_loadgen: "loadgen"              # load-generator pods
+node_infra: "infra"                  # latency-exporter
+
+# ── Kafka consumer fetch sizes (stateless study only;) ──
+# Kafka's defaults are 1 MiB per partition, 50 MiB per request, 64 KiB receive buffer.
+# With one input partition per worker, every failing 1M run filled each fetch to the
+# 1 MiB cap with CPU to spare; with these values Kafka Streams 5w passed (average fetch
+# 0.31 MB). Unset in the stateful study (about 80 MB/s per partition at 500k).
+kafka_consumer_max_partition_fetch_bytes: 10485760   # 10 MiB
+kafka_consumer_fetch_max_bytes: 67108864             # 64 MiB
+kafka_consumer_receive_buffer_bytes: 4194304         # 4 MiB
+
+# Execution-name tag for the runs with these fetch sizes, so they do not collide with
+# the 2026-11-23 runs (Kafka defaults) of the same scenario and worker count.
+run_name_tag: "-f10m"

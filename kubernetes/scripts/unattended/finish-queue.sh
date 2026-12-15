@@ -26,12 +26,12 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS="$(cd "$HERE/.." && pwd)"
-EXPERIMENTS="$(cd "$SCRIPTS/../experiments" && pwd)"
+EXPERIMENTS="$(cd "$SCRIPTS/../../evaluation/latency-cost/analysis" && pwd)"  # analysis scripts
 NS="${NS:-default}"
 
 INTERVAL=300
 SCALE_SUT=0
-DEST="$EXPERIMENTS/Stateful-RTM-paper/results/500k"
+DEST="$EXPERIMENTS/../data/raw/stateful/500k"
 NAMES=()
 while [[ $# -gt 0 ]]; do
   case "$1" in

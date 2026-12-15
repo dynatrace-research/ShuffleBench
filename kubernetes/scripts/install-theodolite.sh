@@ -117,5 +117,5 @@ say "Final state:"
 kubectl get benchmarks -n "${NS}"
 echo
 say "Theodolite is ready. Now apply executions, e.g.:"
-say "  kubectl apply -f experiments/Filter-paper/17w/spark-rtm-filter-sel1000/"
+say "  kubectl apply -f ../evaluation/latency-cost/experiments/stateful/7w/spark-rtm-tws-sel1000-ss08192/"
 say "  kubectl get execution -w"

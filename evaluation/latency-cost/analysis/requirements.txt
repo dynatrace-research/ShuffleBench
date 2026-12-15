@@ -1,0 +1,5 @@
+# Analysis scripts (Python 3.12). The paper's figures were made with these versions.
+matplotlib==3.6.3
+numpy==1.26.4
+# experiments/generate.py
+PyYAML==6.0.1

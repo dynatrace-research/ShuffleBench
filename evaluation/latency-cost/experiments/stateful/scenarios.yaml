@@ -1,0 +1,485 @@
+# ─────────────────────────────────────────────────────────────────
+# Stateful RTM-native-shuffle benchmark scenarios.
+#
+# Each scenario binds ONE framework to its STATEFUL path. The generator
+# produces one execution YAML per scenario, per cluster size (worker_counts),
+# per selectivity (selectivities_sweep), per state size (state_sizes_sweep):
+#
+#     <cluster>/<scenario>-sel<NNNN>-ss<NNNNN>/execution.yaml
+# e.g.
+#     4w/spark-rtm-shuffle-sel5000-ss00032/execution.yaml
+#
+# Anything NOT listed here falls back to shared-config.yaml.
+#
+# Per-scenario overrides (all optional):
+#   spark_stateful_mode              rtm-native-shuffle (default) | rtm-native
+#                                    | transform-with-state | rtm-filter-mb-aggregate
+#   spark_rtm_native_snapshot_mode   none (default) | local-disk
+#   spark_rtm_native_snapshot_interval_ms / spark_rtm_native_snapshot_dir
+#   spark_trigger_mode / spark_trigger_realtime / spark_min_batch_duration
+#   processing_mode                  Flink/KStreams only; this branch has no
+#                                    "filter" path so leave unset for stateful.
+#   load: "[..]"                     scalar ladder applied to every cluster
+#   load_per_cluster: {4w: "[..]"}   per-cluster ladder (highest priority)
+#   workers_per_cluster: {4w: N}     dynamic-scaling worker override
+# ─────────────────────────────────────────────────────────────────
+
+flink-stateful:
+  framework: flink
+  description: "Flink stateful shuffle (matcher -> keyBy -> aggregate, RocksDB, ckpt 2 s)"
+
+kstreams-stateful:
+  framework: kstreams
+  description: "Kafka Streams stateful shuffle (matcher -> repartition -> stateful counter)"
+
+# Control run: the same job with Spark's RocksDB memory
+# settings (128 MiB block cache, 4 x 128 MiB write buffers per store) instead of
+# Kafka Streams' defaults (50 MiB, 3 x 16 MiB). Heap stays 3 GiB, as for Spark.
+# Run at 7w and 8w first; if the provisioning point does not move, the
+# kstreams-stateful data stands and this becomes one sentence in the paper.
+kstreams-stateful-rdbparity:
+  framework: kstreams
+  description: "Kafka Streams stateful shuffle with Spark's RocksDB memory settings (control run)"
+  kstreams_rocksdb_memory_parity: true
+
+# Same as above with two stream threads per pod (2026-11-17). With parity on, the
+# 5w run was bound by its single stream thread (pods at ~1.0 of 1.5 cores, thread
+# never idle), while Flink runs 2 tasks per worker and Spark 2 slots. Two threads
+# give Kafka Streams the same 2 threads per worker; with input partitions = workers
+# there are 2 tasks per pod (matcher, aggregation), one per thread.
+kstreams-stateful-rdbparity-2t:
+  framework: kstreams
+  description: "Kafka Streams stateful shuffle, Spark's RocksDB memory settings, 2 stream threads per pod"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+
+
+# RTM trigger + min-batch-duration inherit shared-config (2s / 100ms).
+#
+# NOTE: this arm persists NO application state, while Flink checkpoints
+# RocksDB every 2s and KStreams maintains a replicated changelog. It is
+# therefore NOT the fair cross-framework point — report it as an ablation
+# showing what the RTM path costs when durability is discarded. The
+# headline RTM arm is spark-rtm-shuffle-snap below.
+spark-rtm-shuffle:
+  framework: spark
+  description: "Spark RTM two-stage native shuffle, NO state durability (speed-ceiling ablation)"
+  benchmark: "shuffle-spark"          # exposes SPARK_STATEFUL_MODE + input-shuffle-topic
+  spark_stateful_mode: "rtm-native-shuffle"
+  # Must be pinned to heap, for the same reason as spark-rtm-shuffle-snap: the RTM
+  # backend otherwise falls back to the global state_backend, which is "rocksdb"
+  # for Flink's benefit. This arm then ran the embedded RocksDB store with full
+  # changelog + snapshot writes to EFS — the exact opposite of the no-durability
+  # ceiling it is supposed to establish.
+  spark_rtm_native_state_backend: "heap"
+  spark_rtm_native_snapshot_mode: "none"
+
+# ── Arm B: the FAIR RTM point (headline cross-framework figure) ──
+# Identical pipeline, plus async per-partition state snapshots at the 2s
+# fairness anchor (= flink_checkpointing_interval_ms = kstreams_commit_interval_ms).
+# Snapshots land in /tmp/spark/rtm-state, inside the EFS-backed
+# spark-checkpoint-pvc mount, so this arm is STORAGE-MATCHED with Flink's
+# checkpoints rather than writing to throwaway node-local disk.
+#
+# Double duty:
+#   1. Fairness — the only RTM arm that pays for durability like the others do.
+#   2. Attribution — snapshotting is async and touches only application state,
+#      never the engine's synchronous trigger-boundary commit. Contrasting this
+#      arm against spark-rtm-shuffle (mode=none) across the state-size sweep
+#      decomposes the latency tail into an application-state component and an
+#      engine component. A flat tail proves the tail is the RTM boundary commit.
+spark-rtm-shuffle-snap:
+  framework: spark
+  description: "Spark RTM two-stage native shuffle + async EFS state snapshots (fair RTM point)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "rtm-native-shuffle"
+  # Must be pinned. The RTM state backend otherwise falls back to the global
+  # state_backend, which is "rocksdb" for Flink's benefit, so this arm resolved to
+  # the RocksDB backend — and that path force-sets SPARK_RTM_NATIVE_SNAPSHOT_MODE
+  # to "none", overriding the local-disk mode below. The arm therefore ran as a
+  # second RocksDB arm with its snapshotter switched off, and the two settings
+  # underneath it had no effect.
+  spark_rtm_native_state_backend: "heap"
+  spark_rtm_native_snapshot_mode: "local-disk"
+  spark_rtm_native_snapshot_interval_ms: "2000"
+
+# ── Design (c) on Spark 4.3 ──
+# The spark-rtm-tws job with its keyed shuffle and transformWithState replaced by
+# the Kafka shuffle (input-shuffle, keyed by rule) and a mapPartitions stage that
+# opens Spark's RocksDB state store itself. On 4.3 it shares with spark-rtm-tws the
+# engine, the state store settings, the state encoding and the Kafka
+# client settings. Remaining differences: shuffle path, operator,
+# state store checkpoint format v1 (v2 needs Spark's commit-log lineage), the
+# preferred-locations patch + 30 s locality wait, two queries instead of one.
+# input-shuffle lives on the main brokers (was a dedicated cluster).
+spark-rtm-shuffle-rocksdb:
+  framework: spark
+  description: "Spark RTM two-stage native shuffle + Spark's own RocksDBStateStoreProvider via the StateStore API, batch-id versioned (ALOS); state-store-identical to spark-mb-tws"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "rtm-native-shuffle"
+  spark_rtm_native_state_backend: "spark-statestore"
+  # Spark 4.3 would turn async progress tracking on for both queries (Spark sees no
+  # stateful operator). Off, as for spark-rtm-tws; the job also defaults to off.
+  spark_async_progress_tracking: false
+  # The preferred-locations patch must stay ON for this arm (generate.py default true).
+  spark_kafka_rtm_preferred_locations: true
+  # Overrides the global 0. That global exists so stateless RTM tasks spread
+  # evenly, but this arm keeps RocksDB state on the executor that owns a Kafka
+  # partition. KafkaBatchInputPartition.preferredLocations() pins each partition
+  # to an executor by consistent hash. In Real-Time Mode upstream Spark 4.1.1 sets
+  # NO preferred location (KafkaMicroBatchStream.planInputPartitions(start) passes
+  # preferredLoc=None), so this wait was a no-op until the SHUFFLEBENCH PATCH in
+  # shuffle-spark/src/main/scala/.../KafkaMicroBatchStream.scala restored the
+  # micro-batch placement for RTM. With the wait at 0 Spark
+  # discards that hint immediately, so a partition lands on a different executor
+  # almost every epoch. Each move re-hydrates from EFS (3-7 s against a 2 s
+  # boundary), leaves the previous executor's store open until the JVM exits
+  # (~192 MB of native arenas each, which is what fills the pod), and lets two
+  # executors write one partition's SSTs concurrently -> "Mismatch in unique ID".
+  # 6 partitions over 12 slots means the preferred executor is essentially
+  # always free, so this should not cost scheduling delay in steady state.
+  #
+  # The wait must exceed the worst-case batch duration, not the 2 s boundary.
+  # While a partition's preferred executor is still inside a long batch it is
+  # busy, so a wait shorter than that batch expires and Spark places the task
+  # elsewhere — the exact migration this setting exists to prevent, and each one
+  # costs a 10-16 s re-hydrate. At 3 s against 10-16 s batches the hint was
+  # discarded on essentially every epoch. 30 s covers a slow batch while still
+  # failing over quickly enough if an executor genuinely dies.
+  spark_locality_wait: "30s"
+  # Executor heap: the global 3g, as spark-rtm-tws (parity).
+  # The former 1536m override was sized for the retired hand-rolled store's 1338 MiB
+  # shared RocksDB pool; Arm C now uses Spark's store with spark-rtm-tws's RocksDB
+  # settings. 7w at 4.3: p50 15 ms with 3g vs 14 ms with 1536m (3 reps each), same CPU.
+
+# ── Arm A: the anchor — what Spark actually offers for stateful today ──
+# Engine-managed state store, real checkpointing, real recovery. Without this
+# arm the study compares a hand-written operator against two production
+# engines with nothing to answer "compared to what?".
+#
+# Run at WORKER-COUNT PARITY with the RTM arms at fixed 1M/2M load, so the
+# ladder is a single point. If micro-batch cannot sustain the load at RTM's
+# worker count, report that as a pass/fail sustainability outcome and do NOT
+# plot its latency — an unsustained run's latency is an artifact of growing
+# lag, not of the engine. In that case add a second run at a worker count that
+# does sustain, to obtain a comparable latency distribution.
+#
+# realtime_mode_enabled MUST be false: the engine refuses ProcessingTime while
+# RTM is on.
+spark-mb-tws:
+  framework: spark
+  description: "Spark micro-batch transformWithState (engine state-store anchor)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "processing"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "false"
+  # Pinned so spark-mb-tws and spark-rtm-tws use the same state-store checkpoint
+  # format (RTM requires v2 on Spark 4.3.0; micro-batch would default to v1).
+  spark_state_store_checkpoint_format_version: 2
+
+# ── Native stateful Real-Time Mode (Spark 4.3.0) ──────────────────────────────
+# The SAME job as spark-mb-tws (transform-with-state: matcher flatMap, groupBy on
+# the match key, transformWithState with StatefulMatcherProcessor); only the
+# trigger differs. Under Trigger.RealTime, Spark 4.3.0 runs the keyed shuffle as
+# a pipelined streaming shuffle and calls handleInputRows once per record.
+#   - spark_trigger_realtime is the RTM batch duration, i.e. the checkpoint
+#     interval (2 s, the Flink checkpoint parity anchor), not a batching floor.
+#   - Source tasks (one per Kafka partition) and stateful tasks (one per shuffle
+#     partition) hold their cores concurrently for the whole batch: with W input
+#     partitions and W shuffle partitions this needs 2W cores = W workers x 2.
+#   - Stateful RTM commits progress synchronously (no async progress tracking).
+#   - Runs upstream Kafka source behaviour: the RTM preferred-location patch is OFF.
+#     Its state sits after the shuffle in Spark's stateful operator, which already
+#     prefers the executor holding the store, so the patch has nothing to fix here.
+spark-rtm-tws:
+  framework: spark
+  description: "Spark native stateful Real-Time Mode transformWithState (Spark 4.3.0)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+# Diagnostic arm: spark-rtm-tws cut into two RTM queries at the
+# `input-shuffle` topic on the main brokers. Query 1: matcher -> input-shuffle (identity
+# partitions, no keying). Query 2: input-shuffle -> Spark's pipelined shuffle ->
+# transformWithState (same processor) -> output. Every setting below equals
+# spark-rtm-tws (heap 3g and locality wait 0 from the globals, preferred-locations
+# patch off, checkpoint format v2), so the split and the Kafka hop are the only
+# differences. Query 1's async progress tracking is off (the job default for this mode;
+# Spark 4.3 would enable it for the stateless query), so both queries commit
+# synchronously, as spark-rtm-tws does. Guarantee: at-least-once output as every arm,
+# but state becomes at-least-once (a replay of query 1 is counted again by query 2).
+spark-rtm-decoupled-tws:
+  framework: spark
+  description: "Spark native stateful RTM split into two queries at an intermediate topic (diagnostic, Spark 4.3.0)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "rtm-decoupled-tws"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+  spark_async_progress_tracking: false
+  # Real-Time Mode runs all stages of a query concurrently: query 1 needs W slots
+  # (readers + matcher), query 2 needs 2W (readers of input-shuffle + transformWithState
+  # after Spark's shuffle), 3W in all, against 2W for spark-rtm-tws. With 2 slots per
+  # worker the first smoke run failed (CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT: "needs 14
+  # concurrent task slots ... only 7 are currently free"). Same pods (1.5 vCPU, 4608 Mi),
+  # 3 task slots per worker instead of 2; report as a difference.
+  spark_worker_cores: 3
+  spark_executor_cores: "3"
+  spark_task_cpus: 1
+
+# ── 2026-11-19 queue: rerun and interval sensitivity ────
+# Each entry has its own name, so its execution and result folder never collide
+# with the existing spark-rtm-tws / flink-stateful / kstreams-...-2t folders.
+
+# Identical to spark-rtm-tws. Reruns 7w on the same day and setup as the 8w run of
+# 2026-11-19 (Spark diagnostics written to EFS), whose median (~165 ms) was above the 7w
+# run of 2026-11-18 (147 ms). Tells day/diagnostics effects from worker count.
+spark-rtm-tws-rerun:
+  framework: spark
+  description: "Spark native stateful RTM transformWithState, rerun of spark-rtm-tws (identical settings)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+# Interval sensitivity: the 2 s anchor (RTM trigger = Flink checkpoint interval =
+# Kafka Streams commit interval) raised to 10 s for all three systems, each at its
+# provisioning point. Everything else equals the base scenario. Motivation:
+# Morillo (Medium, 2026-11-16) measured Spark RTM p50 165 ms at a 5 s trigger vs
+# ~40 ms at 30-60 s, with Flink's median flat. Sensitivity only, not the main runs.
+spark-rtm-tws-int10s:
+  framework: spark
+  description: "spark-rtm-tws with a 10 s RTM trigger (interval sensitivity)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "10000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+flink-stateful-int10s:
+  framework: flink
+  description: "flink-stateful with a 10 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_interval_ms: "10000"
+
+# Same settings as kstreams-stateful-rdbparity-2t; short name keeps the execution
+# name below 63 characters.
+kstreams-2t-int10s:
+  framework: kstreams
+  description: "kstreams-stateful-rdbparity-2t with a 10 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_commit_interval_ms: "10000"
+
+# ── 2026-11-22 queue: repeatability at 7w and a 30 s interval point ───────────
+# rerun2/rerun3: identical to spark-rtm-tws. The 7w runs of 2026-11-18 (drained the
+# ~20M startup backlog in ~10 min, p50 147 ms) and 2026-11-19 (never drained it,
+# p50 >= 10 s) disagree; two more runs show how often 7w drains it.
+spark-rtm-tws-rerun2:
+  framework: spark
+  description: "Spark native stateful RTM transformWithState, second rerun of spark-rtm-tws (identical settings)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+spark-rtm-tws-rerun3:
+  framework: spark
+  description: "Spark native stateful RTM transformWithState, third rerun of spark-rtm-tws (identical settings)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+# Interval sensitivity, third point (2 s / 10 s / 30 s), same rule as the int10s set.
+spark-rtm-tws-int30s:
+  framework: spark
+  description: "spark-rtm-tws with a 30 s RTM trigger (interval sensitivity)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "30000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+flink-stateful-int30s:
+  framework: flink
+  description: "flink-stateful with a 30 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_interval_ms: "30000"
+
+kstreams-2t-int30s:
+  framework: kstreams
+  description: "kstreams-stateful-rdbparity-2t with a 30 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_commit_interval_ms: "30000"
+
+# ── Scenario 2 (single-app variant): RTM filter + idiomatic micro-batch agg ──
+# Stage 1 (matcher) is the SAME RTM-legal MapPartitionsExec as spark-rtm-shuffle
+# — writes to input-shuffle under Trigger.RealTime. Stage 2 reads input-shuffle
+# and runs Spark's own transformWithState under Trigger.ProcessingTime (native
+# micro-batch, not a RTM fallback), one driver, two queries — see
+# runFilterMicrobatchPipeline() in SparkStructuredStreamingShuffle.java for why
+# mixing trigger types in one app is safe. This isolates ONE variable against
+# spark-mb-tws: stage-2 implementation only (transformWithState-on-input-shuffle
+# vs the hand-rolled in-heap counter), not resource isolation — contrast with a
+# genuine two-app split if that is ever built instead.
+#
+# spark_trigger_mode/spark_realtime_mode_enabled describe stage 1 only (stage 2
+# is hardcoded to ProcessingTime in Java, reusing spark_trigger_realtime as its
+# own interval — the 2s fairness anchor applies to BOTH stages this way, with
+# no new config knob). Required "realtime"/"true" here purely to satisfy the
+# spark-master entrypoint's pre-flight consistency guard.
+spark-rtm-filter-mb-aggregate:
+  framework: spark
+  description: "Spark RTM filter (stage 1) + micro-batch transformWithState aggregation (stage 2); isolates stage-2 implementation against spark-mb-tws"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "rtm-filter-mb-aggregate"
+  spark_trigger_mode: "realtime"
+  spark_realtime_mode_enabled: "true"
+  # spark_trigger_realtime / spark_min_batch_duration inherit shared-config (2s / 100ms).
+
+# ─────────────────────────────────────────────────────────────────
+# OPTIONAL baselines — uncomment to add single-stage points.
+# ─────────────────────────────────────────────────────────────────
+#
+# spark-rtm-native:
+#   framework: spark
+#   description: "Spark RTM single-stage native (assumes co-partitioning; optimistic upper bound)"
+#   benchmark: "shuffle-spark"
+#   spark_stateful_mode: "rtm-native"
+
+# ── 2026-11-25 queue: 5 s point of the interval sweep ──
+# Same entries as the -int10s ones, interval 5 s; run at the same worker counts
+# (Flink 6w, Kafka Streams 5w, Spark RTM 7w) to complete 2 / 5 / 10 / 30 s.
+spark-rtm-tws-int5s:
+  framework: spark
+  description: "spark-rtm-tws with a 5 s RTM trigger (interval sensitivity)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "5000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+
+flink-stateful-int5s:
+  framework: flink
+  description: "flink-stateful with a 5 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_interval_ms: "5000"
+
+kstreams-2t-int5s:
+  framework: kstreams
+  description: "kstreams-stateful-rdbparity-2t with a 5 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_commit_interval_ms: "5000"
+
+# ---- 2026-11-26: flush-timeout sensitivity and Kafka Streams exactly-once ----
+# Run at one worker count each; not part of the fronts.
+flink-stateful-bt10:
+  framework: flink
+  description: "flink-stateful with a 10 ms network buffer timeout (default 100 ms)"
+  flink_buffer_timeout_ms: "10"
+
+spark-rtm-tws-bt10:
+  framework: spark
+  description: "spark-rtm-tws with a 10 ms streaming-shuffle buffer wait (default 50 ms)"
+  benchmark: "shuffle-spark"
+  spark_stateful_mode: "transform-with-state"
+  spark_trigger_mode: "realtime"
+  spark_trigger_realtime: "2000 milliseconds"
+  spark_realtime_mode_enabled: "true"
+  spark_state_store_checkpoint_format_version: 2
+  spark_kafka_rtm_preferred_locations: false
+  spark_shuffle_streaming_buffer_wait_ms: "10"
+
+kstreams-2t-eos:
+  framework: kstreams
+  description: "kstreams-stateful-rdbparity-2t with exactly_once_v2 (equal state guarantee); latency read uncommitted"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_processing_guarantee: "exactly_once_v2"
+
+kstreams-2t-eos-rc:
+  framework: kstreams
+  description: "kstreams-2t-eos with the latency exporter reading committed records only"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_processing_guarantee: "exactly_once_v2"
+  latency_exporter_isolation_level: "read_committed"
+
+# ---- 2026-11-27: equal guarantees. Main rule: each system with the weakest
+# guarantee it offers, at least at-least-once. Flink at-least-once checkpointing (state may
+# count a replayed record twice, as Kafka Streams' default); Spark cannot be weakened
+# (state committed with its offsets). flink-stateful (EXACTLY_ONCE) and kstreams-2t-eos are
+# the series that match Spark's guarantee.
+flink-stateful-alos:
+  framework: flink
+  description: "flink-stateful with AT_LEAST_ONCE checkpointing (main series)"
+  flink_checkpointing_mode: "AT_LEAST_ONCE"
+
+flink-stateful-alos-int5s:
+  framework: flink
+  description: "flink-stateful-alos with a 5 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_mode: "AT_LEAST_ONCE"
+  flink_checkpointing_interval_ms: "5000"
+
+flink-stateful-alos-int10s:
+  framework: flink
+  description: "flink-stateful-alos with a 10 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_mode: "AT_LEAST_ONCE"
+  flink_checkpointing_interval_ms: "10000"
+
+flink-stateful-alos-int30s:
+  framework: flink
+  description: "flink-stateful-alos with a 30 s checkpoint interval (interval sensitivity)"
+  flink_checkpointing_mode: "AT_LEAST_ONCE"
+  flink_checkpointing_interval_ms: "30000"
+
+# ---- 2026-11-27: main stateful view = exactly-once state for all three. Kafka
+# Streams exactly_once_v2 interval sweep (as kstreams-2t-int*s, guarantee changed only).
+kstreams-2t-eos-int5s:
+  framework: kstreams
+  description: "kstreams-2t-eos with a 5 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_processing_guarantee: "exactly_once_v2"
+  kstreams_commit_interval_ms: "5000"
+
+kstreams-2t-eos-int10s:
+  framework: kstreams
+  description: "kstreams-2t-eos with a 10 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_processing_guarantee: "exactly_once_v2"
+  kstreams_commit_interval_ms: "10000"
+
+kstreams-2t-eos-int30s:
+  framework: kstreams
+  description: "kstreams-2t-eos with a 30 s commit interval (interval sensitivity)"
+  kstreams_rocksdb_memory_parity: true
+  kstreams_num_stream_threads_per_cluster: {3w: 2, 4w: 2, 5w: 2, 6w: 2, 7w: 2, 8w: 2, 9w: 2, 10w: 2, 11w: 2, 12w: 2, 13w: 2, 14w: 2}
+  kstreams_processing_guarantee: "exactly_once_v2"
+  kstreams_commit_interval_ms: "30000"
+  # Kafka Streams rejects commit.interval.ms > producer transaction.timeout.ms (10 s default)
+  # under exactly-once; brokers allow up to 2 h (values.yaml transaction.max.timeout.ms).
+  kstreams_producer_transaction_timeout_ms: "60000"

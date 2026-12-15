@@ -1,53 +1,105 @@
 # Running ShuffleBench in Kubernetes
 
-***Make sure to adjust all images in the Kubernetes manifests to the registry you published you images to!***
+***The manifests refer to images under `your.registry.example`. Build and publish the images to
+your registry first and replace that name everywhere in this folder (see
+[`evaluation/latency-cost/README.md`](../evaluation/latency-cost/README.md#images)).***
 
-The following document provides documentation on how to set up a Kubernetes cluster in AWS and run the ShuffleBench implementations:
+This document describes how to set up a Kubernetes cluster in AWS and run the ShuffleBench
+implementations as in the latency-cost study. The study's experiment definitions are in
+[`evaluation/latency-cost/experiments`](../evaluation/latency-cost/experiments).
 
-## Setup Kubernetes Cluster in AWS
+## Set up the Kubernetes cluster in AWS
 
-The `cluster.yaml` file defines an [Amazon EKS](https://aws.amazon.com/eks/) Kubernetes cluster consisting of 3 node groups.
-To set it up, **adjust the cluster name in the file** and run:
+`cluster.yaml` defines an [Amazon EKS](https://aws.amazon.com/eks/) cluster with the node groups
+and instance types of the study (one node per worker pod):
+
+| Node group | Instance type | Used for |
+|---|---|---|
+| `sut` | m6in.large | workers of the system under test (W nodes) |
+| `kafka` | m6in.2xlarge | Kafka brokers (3; 6 for the 2M records/s runs) |
+| `loadgen` | m6in.xlarge | load generators (2 at 500k, 4 at 1M, 8 at 2M records/s) |
+| `manager` | m6i.large | Flink JobManager, Spark master and driver |
+| `infra` | m6i.xlarge | Theodolite, Prometheus, Grafana, Strimzi |
+
+**Adjust the cluster name, region and node counts in the file**, then run:
 
 ```sh
-eksctl create cluster -f cluster.yaml # Make sure to adjust the cluster name before
+eksctl create cluster -f cluster.yaml
 ```
 
-EKS does not set up the Kubernetes metric server by default, which means that `kubectl top` does not work out-of-the-box.
-To install it, run:
+The node counts in `cluster.yaml` are a starting point. Scale the node groups to the configuration
+you want to run, for example with `eksctl scale nodegroup` or:
 
 ```sh
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+scripts/scale-cluster.sh sut 7        # 7 worker nodes
+scripts/scale-cluster.sh kafka 3
+scripts/scale-cluster.sh loadgen 2
 ```
 
-To later run Kafka, we need to create the `kafka` storage class. For AWS, this can be done by running:
+EKS does not install the Kubernetes metrics server, so `kubectl top` does not work by default:
+
+```sh
+kubectl apply -f metrics-server.yaml
+```
+
+Kafka needs the `kafka` storage class (gp3 [Amazon EBS](https://aws.amazon.com/ebs/) volumes):
 
 ```sh
 kubectl apply -f aws/kafka-storage-class.yaml
 ```
 
-When installing Kafka, this storage class ensures that corresponding [Amazon EBS](https://aws.amazon.com/ebs/) volumes are created.
+Flink and Spark write their checkpoints to a shared [Amazon EFS](https://aws.amazon.com/efs/) file
+system. Create it and its storage class and volume claims as described in
+[`aws/EFS-README.md`](aws/EFS-README.md) (`aws/efs-setup.sh`).
 
-**Hint: Both the EKS cluster and the EBS volumes are rather heavy-sized and, thus, might cause high costs when run for longer time.**
+**Hint: the EKS cluster, the Kafka volumes (2500 GiB per broker) and EFS cause high costs when they
+run for a long time.**
 
-## Install Theodolite
+## Install Theodolite and the benchmarks
 
-[Theodolite](https://www.theodolite.rocks/) is a framework for running scalability benchmark in Kubernetes.
-We use it currently for two reasons:
-* Setting up our benchmark infrastructure including Kafka, Prometheus and Prometheus-related monitoring.
-* Defining benchmarks for throughput, latency, and scalability experiments.
-
-We can install Theodolite with:
+[Theodolite](https://www.theodolite.rocks/) sets up the benchmark infrastructure (Kafka with
+Strimzi, Prometheus, Grafana) and runs the experiments from `Benchmark` and `Execution` resources.
+The study used the Theodolite Helm chart vendored in [`theodolite/`](theodolite), with the
+operator pinned to v0.9.0 in `values.yaml`. Fetch the chart's dependencies once, then install
+Theodolite, the benchmark ConfigMaps and the three benchmarks with one script:
 
 ```sh
-helm repo add theodolite https://www.theodolite.rocks
-helm repo update
-helm install theodolite theodolite/theodolite -f https://raw.githubusercontent.com/cau-se/theodolite/main/helm/preconfigs/extended-metrics.yaml -f values.yaml -f values-nodegroups.yaml -f values-aws-kafka-storage.yaml
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add strimzi https://strimzi.io/charts/
+helm dependency update theodolite/helm
+./scripts/install-theodolite.sh
 ```
 
-## Manually Run Benchmark Implementations
+The script waits for the operator, recreates the ConfigMaps `shufflebench-resources-*` from the
+folders `shuffle-*`, and applies `theodolite-benchmark-{flink,kstreams,spark}.yaml`. Run it again
+after changing a manifest, so that the ConfigMaps match.
 
-The `shuffle-kstreams`, `shuffle-hzcast`, `shuffle-flink`, and `shuffle-load-generator` directories contain Kubernetes manifest files to run the individual components. For example, to deploy the Kafka Streams implementation with the load generator, run:
+## Run the experiments
+
+Generate the executions of a study and run those of one worker count, one at a time (the cluster
+must have that many `sut` nodes):
+
+```sh
+cd ../evaluation/latency-cost/experiments
+./generate.py
+./run-executions.sh stateful/7w spark-rtm-tws-sel1000-ss08192
+```
+
+Collect the results before the operator or Prometheus pods restart (both keep data in `emptyDir`
+volumes):
+
+```sh
+scripts/unattended/fetch-queue-results.sh --dest ../evaluation/latency-cost/data/raw/stateful/500k
+```
+
+Further helpers in [`scripts/`](scripts): `dump-per-series-metrics.sh` (node and pod metrics per
+series), `reset-spark-bench.sh` and `teardown-flink.sh` (clean up after an aborted execution).
+
+## Run the implementations manually
+
+The `shuffle-*` folders contain the Kubernetes manifests of each component. For example, to deploy
+the Kafka Streams implementation with the load generator:
 
 ```sh
 kubectl apply -f shuffle-latency-exporter # Only required if latency should be measured
@@ -56,9 +108,7 @@ kubectl apply -f shuffle-kstreams
 kubectl apply -f shuffle-load-generator
 ```
 
-You might want to adjust the manifests before to, for example, test different load intensities, numbers of replicas, or framework-specific configurations.
-
-To remove the components run:
+To remove the components, run:
 
 ```sh
 kubectl delete -f shuffle-load-generator
@@ -67,46 +117,10 @@ kubectl delete -f shuffle-kstreams
 kubectl delete -f shuffle-latency-exporter
 ```
 
-Doing this manually for many different configurations can be exhaustive work. We now see how to automate this with Theodolite.
-
-## Install Theodolite Benchmarks
-
-Theodolite automates benchmarking in Kubernetes by providing [Kubernetes CRDs](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/) for benchmarks and their executions. We provide one benchmark for each evaluated framework. To install them, run the following commands:
-
-```sh
-# Delete configmaps if already created before
-kubectl delete configmaps --ignore-not-found=true shufflebench-resources-load-generator shufflebench-resources-latency-exporter shufflebench-resources-kstreams shufflebench-resources-hzcast shufflebench-resources-flink shufflebench-resources-spark 
-kubectl create configmap shufflebench-resources-load-generator --from-file ./shuffle-load-generator/
-kubectl create configmap shufflebench-resources-latency-exporter --from-file ./shuffle-latency-exporter/
-kubectl create configmap shufflebench-resources-kstreams --from-file ./shuffle-kstreams/
-kubectl create configmap shufflebench-resources-hzcast --from-file ./shuffle-hzcast/
-kubectl create configmap shufflebench-resources-flink --from-file ./shuffle-flink/
-kubectl create configmap shufflebench-resources-spark --from-file ./shuffle-sparkStructuredStreaming/
-
-kubectl apply -f theodolite-benchmark-kstreams.yaml
-kubectl apply -f theodolite-benchmark-hzcast.yaml
-kubectl apply -f theodolite-benchmark-flink.yaml
-kubectl apply -f theodolite-benchmark-spark.yaml
-```
-
-## Run Theodolite Benchmarks
-
-To execute the installed benchmarks, Theodolite `Execution`s have to be deployed.
-
-*Coming soon...*
-
 ## Uninstall
 
-To uninstall Theodolite, it is sufficient to run:
-
 ```sh
-helm uninstall theodolite
-```
-
-This will also delete the EBS volumes created for Kafka.
-
-To remove the EKS cluster, run (mind the `--disable-nodegroup-eviction` option!):
-
-```sh
+helm uninstall theodolite                      # also deletes the Kafka volumes
+(cd aws && ./efs-teardown.sh <cluster-name> [region])   # before deleting the cluster
 eksctl delete cluster -f cluster.yaml --disable-nodegroup-eviction
 ```

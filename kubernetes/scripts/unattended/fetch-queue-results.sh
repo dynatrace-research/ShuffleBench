@@ -19,16 +19,16 @@
 #      LOCAL_RESULTS_DIR). Skip with --no-dump.
 #   6. Prints the cleanup commands (not run).
 #
-# --dest defaults to experiments/Stateful-RTM-paper/results/500k.
+# --dest defaults to evaluation/latency-cost/data/raw/stateful/500k.
 # Run it before the operator or Prometheus pods restart: both keep data in emptyDirs.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS="$(cd "$HERE/.." && pwd)"
-EXPERIMENTS="$(cd "$SCRIPTS/../experiments" && pwd)"
+EXPERIMENTS="$(cd "$SCRIPTS/../../evaluation/latency-cost/analysis" && pwd)"  # analysis scripts
 NS="${NS:-default}"
 
-DEST="$EXPERIMENTS/Stateful-RTM-paper/results/500k"
+DEST="$EXPERIMENTS/../data/raw/stateful/500k"
 DUMP=1
 FORCE=0
 while [[ $# -gt 0 ]]; do
@@ -41,7 +41,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 mkdir -p "$DEST"
-DEST="$(cd "$DEST" && pwd)"
+mkdir -p "$DEST"; DEST="$(cd "$DEST" && pwd)"
 
 say() { echo; echo "### $*"; }
 

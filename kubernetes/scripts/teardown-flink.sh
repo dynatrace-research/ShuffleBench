@@ -23,14 +23,14 @@
 #
 # Usage:
 #   ./teardown-flink.sh                              # default execution name
-#   ./teardown-flink.sh shufflebench-rtm-4w-01-flink # specific execution
+#   ./teardown-flink.sh shufflebench-6w-flink-stateful-sel1000-ss08192 # specific execution
 #
 # After this finishes you can immediately:
-#   ./reset-spark-bench.sh shufflebench-rtm-4w-05-spark-rtm-tuned
-#   kubectl apply -f experiments/Spark-RTM-paper/4w/05-spark-rtm-tuned/execution.yaml
+#   ./reset-spark-bench.sh shufflebench-7w-spark-rtm-tws-sel1000-ss08192
+#   kubectl apply -f ../evaluation/latency-cost/experiments/stateful/7w/spark-rtm-tws-sel1000-ss08192/execution.yaml
 set -euo pipefail
 
-EXEC="${1:-shufflebench-rtm-4w-01-flink}"
+EXEC="${1:-shufflebench-6w-flink-stateful-sel1000-ss08192}"
 FLINK_DIR="${FLINK_DIR:-shuffle-flink}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 K8S_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -106,11 +106,11 @@ cat <<EOF
 Cluster is now clean and ready for the next framework. Typical next steps:
 
   # If the next run is Spark:
-  ${SCRIPT_DIR}/reset-spark-bench.sh shufflebench-rtm-4w-05-spark-rtm-tuned
-  kubectl apply -f experiments/Spark-RTM-paper/4w/05-spark-rtm-tuned/execution.yaml
+  ${SCRIPT_DIR}/reset-spark-bench.sh shufflebench-7w-spark-rtm-tws-sel1000-ss08192
+  kubectl apply -f ../evaluation/latency-cost/experiments/stateful/7w/spark-rtm-tws-sel1000-ss08192/execution.yaml
 
   # If the next run is Kafka Streams:
-  kubectl apply -f experiments/Spark-RTM-paper/4w/02-kstreams/execution.yaml
+  kubectl apply -f ../evaluation/latency-cost/experiments/stateful/5w/kstreams-2t-eos-sel1000-ss08192/execution.yaml
 
 Sanity-check Kafka topic offsets are back at 0:
   BROKER=\$(kubectl get pod -l strimzi.io/cluster=theodolite-kafka,strimzi.io/component-type=kafka -o jsonpath='{.items[0].metadata.name}')
