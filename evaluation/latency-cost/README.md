@@ -1,7 +1,7 @@
 # Latency–Cost Benchmarking of Stream Processing Frameworks: Replication Package
 
-Material for the paper *Latency–Cost Benchmarking Analysis of Stream Processing Frameworks*
-(under submission to PVLDB). It compares Apache Flink 2.0, Kafka Streams 4.2 and Apache Spark 4.3
+Material for the paper *Latency–Cost Benchmarking Analysis of Stream Processing Frameworks*.
+It compares Apache Flink 2.0, Kafka Streams 4.2 and Apache Spark 4.3
 (Real-Time Mode and micro-batch) on a stateless and a stateful ShuffleBench workload, on Kubernetes
 (Amazon EKS).
 
@@ -200,7 +200,7 @@ Kafka clients 3.9.2), Spark 4.3.0, Java 21, Theodolite operator v0.9.0 (chart ve
 ## License and citation
 
 Code: Apache-2.0, as ShuffleBench. Raw results, logs and per-run plots on Zenodo: CC BY 4.0.
-If you use this material, please cite the paper and the Zenodo record
+If you use this material, please cite the Zenodo record
 (see [`CITATION.cff`](../../CITATION.cff)), and ShuffleBench:
 
 > Sören Henning, Adriano Vogel, Michael Leichtfried, Otmar Ertl, and Rick Rabiser. 2024. ShuffleBench:

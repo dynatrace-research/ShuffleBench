@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-message: "If you use this latency-cost study of ShuffleBench, please cite it using these metadata."
-title: "ShuffleBench: latency-cost study (branch ShuffleBench-Latency-Cost-PVLDB)"
+message: "If you use this latency-cost study of ShuffleBench, please cite it using these metadata. A reference to the paper will be added once it is public."
+title: "Latency–Cost Benchmarking Analysis of Stream Processing Frameworks: Code and Raw Results"
 authors:
   - family-names: Marques Garcia
     given-names: Adriano
@@ -20,27 +20,6 @@ authors:
 repository-code: "https://github.com/dynatrace-research/ShuffleBench"
 license: "Apache-2.0"
 doi: "10.5281/zenodo.25236916"
-preferred-citation:
-  type: article
-  authors:
-    - family-names: Marques Garcia
-      given-names: Adriano
-      orcid: "https://orcid.org/0000-0003-4796-773X"
-    - family-names: Vogel
-      given-names: Adriano
-      orcid: "https://orcid.org/0000-0003-3299-2641"
-    - family-names: Henning
-      given-names: "Sören"
-      orcid: "https://orcid.org/0000-0001-6912-2549"
-    - family-names: Ertl
-      given-names: Otmar
-      orcid: "https://orcid.org/0000-0001-7322-6332"
-    - family-names: Rabiser
-      given-names: Rick
-      orcid: "https://orcid.org/0000-0003-3862-1112"
-  title: "Latency–Cost Benchmarking Analysis of Stream Processing Frameworks"
-  journal: "Proceedings of the VLDB Endowment"
-  status: submitted
 references:
   - type: conference-paper
     authors:

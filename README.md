@@ -56,7 +56,9 @@ The Kubernetes manifests refer to `your.registry.example/shufflebench/...`; repl
 
 If you use this latency-cost study or its material in your research, please cite:
 
-> Adriano Marques Garcia, Adriano Vogel, Sören Henning, Otmar Ertl, and Rick Rabiser. Latency–Cost Benchmarking Analysis of Stream Processing Frameworks. Under submission to *Proceedings of the VLDB Endowment (PVLDB)*. Artifact: [10.5281/zenodo.25236916](https://doi.org/10.5281/zenodo.25236916)
+> Adriano Marques Garcia, Adriano Vogel, Sören Henning, Otmar Ertl, and Rick Rabiser. 2026. Latency–Cost Benchmarking Analysis of Stream Processing Frameworks: Code and Raw Results. Zenodo. DOI: [10.5281/zenodo.25236916](https://doi.org/10.5281/zenodo.25236916)
+
+A reference to the paper will be added here once it is public.
 
 If you use ShuffleBench in your research, please cite:
 
