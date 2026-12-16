@@ -40,7 +40,7 @@ manifests and Theodolite benchmarks in [`kubernetes/`](../../kubernetes).
 | Framework configuration (Sec. 4.3, Table 2) | [`experiments/CONFIG.md`](experiments/CONFIG.md); the manifests in `kubernetes/shuffle-*/` |
 | Measurement (Sec. 4.4) | latency exporter (`latency-exporter/`), Theodolite SLO and metric queries; "Measurement" below |
 | Experiments (Sec. 5-7) | `experiments/stateless/`, `experiments/stateful/` (`scenarios.yaml` names every configuration) |
-| Figures 4-7 | `analysis/make_paper_figures.sh` |
+| Figures 3-6 | `analysis/make_paper_figures.sh` |
 | Tables 3-5 | "Tables" below |
 | Startup drain, micro-batch durations (Sec. 6) | `analysis/drain_time.py`, `analysis/spark_progress.py` |
 
@@ -62,10 +62,10 @@ The output is pixel-identical to the PDFs in `figures/`:
 
 | Figure | Files |
 |---|---|
-| Figure 4: stateless latency-cost fronts | `stateless_cdp_{p50,p99}_{1M,2M}.pdf` |
+| Figure 3: stateless latency-cost fronts | `stateless_cdp_{p50,p99}_{1M,2M}.pdf` |
+| Figure 4: stateful latency-cost fronts | `stateful_cdp_{p50,p99}.pdf` (exactly-once state), `stateful_alos_cdp_{p50,p99}.pdf` (at-least-once state), `legend_cdp.pdf` |
 | Figure 5: stateful worker CPU | `stateful_cpu.pdf` |
-| Figure 6: stateful latency-cost fronts | `stateful_cdp_{p50,p99}.pdf` (exactly-once state), `stateful_alos_cdp_{p50,p99}.pdf` (at-least-once state), `legend_cdp.pdf` |
-| Figure 7: epoch length (checkpoint/commit interval) | `interval_sweep.pdf` |
+| Figure 6: epoch length (checkpoint/commit interval) | `interval_sweep.pdf` |
 
 ### Tables
 
