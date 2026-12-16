@@ -14,7 +14,7 @@ ENV PATH=$JAVA_HOME/bin:$PATH
 
 USER flink
 
-# Copy the shadow jar into Flink's usrlib directory
+# This image is the Flink base for jib (flinkBaseImage in gradle.properties).
 # Do NOT bake the job jar in: jib adds it, and two copies in usrlib load in undefined
-# order. Use Dockerfile.base-nojar for the current base.
+# order. Dockerfile.base-nojar only documents how the paper's base image was derived.
 # COPY build/libs/shuffle-flink-1.0-SNAPSHOT-all.jar /opt/flink/usrlib/shuffle-flink-1.0-SNAPSHOT-all.jar

@@ -154,6 +154,9 @@ repository, which is not public. The code of all of them is the first commit of 
 of ShuffleBench `main`: later images only add optional settings, unset in the runs that used the
 earlier ones.
 
+Rebuilt images run the same code but are not byte-identical to the paper's: the base images and
+the Java 21 package resolve to their current patch releases at build time.
+
 | Image | Tag | Runs | Build |
 |---|---|---|---|
 | `shuffle-flink` | `gb0929eb1` | Flink runs; earlier runs used `g8b00db0f`, identical without the optional `flink.buffer.timeout.ms` and `flink.checkpointing.mode` | `./gradlew :shuffle-flink:jib` |
